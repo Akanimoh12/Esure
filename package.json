@@ -1,0 +1,18 @@
+{
+  "name": "esure-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Esure: Test with confidence. Build on Stellar.",
+  "scripts": {
+    "check": "npm run check --workspace=esure-backend && npm run check --workspace=esure-frontend && npm run check --workspace=esure-cli",
+    "stack": "concurrently \"npm run dev --workspace=esure-backend\" \"npm run dev --workspace=esure-frontend\""
+  },
+  "devDependencies": {
+    "concurrently": "^8.2.0"
+  },
+  "workspaces": [
+    "esure-backend",
+    "esure-frontend",
+    "esure-cli"
+  ]
+}
