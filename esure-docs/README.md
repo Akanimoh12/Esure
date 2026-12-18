@@ -9,6 +9,10 @@ The documentation source for the Esure project.
 - [Backend API contract](./API.md)
 - [Scenario format](./SCENARIOS.md)
 - [Issued asset payment lifecycle](./LIFECYCLE_ISSUED_ASSET_PAYMENT.md)
+- [Clean-room Windows and Unix setup](./CLEAN_ROOM_SETUP.md)
+- [Testnet safety checklist](./TESTNET_SAFETY_CHECKLIST.md)
+- [Live Testnet smoke-run guide](./TESTNET_SMOKE_GUIDE.md)
+- [Privacy and retention](./PRIVACY_AND_RETENTION.md)
 - [Contributor backlog](./BACKLOG.md)
 
 ## Planned content
