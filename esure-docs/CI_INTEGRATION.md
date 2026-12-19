@@ -472,3 +472,22 @@ try {
 For issues or questions:
 - GitHub Issues: https://github.com/Esureorg/Esure/issues
 - Documentation: https://github.com/Esureorg/Esure/tree/main/esure-docs
+
+## Report and Comparison Format Compatibility
+
+Esure reports and comparison artifacts follow an additive compatibility policy for Testnet execution outputs:
+
+- **Required report fields:** `id`/`runId`, `scenarioId`, `scenarioVersion`, `status` (`passed` or `failed`), `steps`, `assertions`, and `summary` (`stepsPassed`, `stepsFailed`, `assertionsPassed`, `assertionsFailed`).
+- **Optional report fields:** `error` (present on failed runs), `transactionHash`, `ledger`, and `durationMs`. Consumers must ignore unknown additive fields so newer backend/CLI releases remain backward compatible with older parsers.
+- **Historical reports & comparison versioning:** Stored or exported JSON reports with `schemaVersion: 1` remain supported for diffing and comparison imports. Comparison artifacts include `formatVersion: 1` alongside baseline and candidate report identifiers without storing Stellar secret seeds or raw XDR.
+
+### Sanitized Comparison Example
+
+```json
+{
+  "formatVersion": 1,
+  "baseline": { "scenarioId": "xlm-payment", "scenarioVersion": 1, "status": "passed" },
+  "candidate": { "scenarioId": "xlm-payment", "scenarioVersion": 2, "status": "passed" },
+  "regressionDetected": false
+}
+```

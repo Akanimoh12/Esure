@@ -400,3 +400,7 @@ All numeric amounts (balances, transaction values, fees) are represented as deci
 - ✗ Incorrect: `"amount": 100, "expected": 25.5`
 
 Decimal strings follow Stellar's stroop representation (at most 7 fractional digits).
+
+### Format compatibility policy
+
+Report payloads preserve additive backward compatibility across `schemaVersion: 1`: required fields (`scenarioId`, `scenarioVersion`, `status`, `steps`, `assertions`, `summary`) remain stable, while optional fields (`error`, `transactionHash`, `ledger`) may be omitted when not applicable. See [CI_INTEGRATION.md](./CI_INTEGRATION.md#report-and-comparison-format-compatibility) for comparison artifact versioning and sanitized examples.
