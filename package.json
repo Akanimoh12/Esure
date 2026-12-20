@@ -5,7 +5,10 @@
   "description": "Esure: Test with confidence. Build on Stellar.",
   "scripts": {
     "check": "npm run check --workspace=esure-backend && npm run check --workspace=esure-frontend && npm run check --workspace=esure-cli",
-    "sbom": "node scripts/generate-sbom.mjs --out-dir sbom-artifacts --verify"
+    "stack": "concurrently \"npm run dev --workspace=esure-backend\" \"npm run dev --workspace=esure-frontend\""
+  },
+  "devDependencies": {
+    "concurrently": "^8.2.0"
   },
   "workspaces": [
     "esure-backend",
