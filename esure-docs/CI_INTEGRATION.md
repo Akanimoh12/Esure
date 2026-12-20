@@ -113,6 +113,179 @@ cd esure-cli && node dist/cli.js run xlm-payment --output json
 }
 ```
 
+## JUnit XML Output
+
+Use `--junit <path>` (or its alias `--junit-file <path>`) with `run` or `run-suite` to write a JUnit XML report artifact for CI test viewers. All scenarios remain Testnet-only; JUnit output is written to disk independently of `--output human` or `--output json`.
+
+```bash
+# Single scenario
+cd esure-cli && node dist/cli.js run xlm-payment --junit ./junit-xlm-payment.xml
+
+# Multi-scenario suite (continue on failure)
+cd esure-cli && node dist/cli.js run-suite xlm-payment issued-asset-payment --junit ./junit-suite.xml
+
+# Multi-scenario suite with fail-fast (marks remaining scenarios as skipped)
+cd esure-cli && node dist/cli.js run-suite xlm-payment issued-asset-payment --fail-fast --junit ./junit-suite.xml --overwrite
+```
+
+- **Overwrite protection and atomic writes**: The CLI writes to a temporary sibling file and renames it atomically so partial writes do not leave corrupt XML. If the target file already exists, the CLI fails with exit code `1` unless `--overwrite` is passed.
+- **When JUnit XML is written vs. omitted**:
+  - `esure run`: writes JUnit XML on pass, step/assertion failure, scenario load/validation error, and Testnet execution error.
+  - `esure run-suite`: validates all targets (and enforces the 50-scenario cap and duplicate check) before network execution. Pre-execution validation errors exit `1` without writing a JUnit file. Once execution starts, per-scenario execution errors are recorded as `<error>` test cases and the JUnit file is written at suite completion.
+  - Signal/timeout aborts (`SIGINT` exit `130`, `SIGTERM` exit `143`, or `--timeout-ms` exit `1`) terminate before artifact writing.
+
+### Element Mapping
+
+| Esure concept | JUnit XML element | Attributes and details |
+| --- | --- | --- |
+| Invocation (`run` or `run-suite`) | `<testsuites>` | `name="esure"`, aggregated `tests`, `failures`, `errors`, plus `skipped` (included **only** when `skipped > 0`) |
+| Scenario | `<testsuite>` | One per scenario in target order; `name="<scenarioId>"` (or raw target path/ID if `esure run` failed before loading the scenario), `tests`, `failures`, `errors`, plus `skipped="1"` on skipped suites |
+| Passing step | `<testcase .../>` | `classname="<scenarioId>"`, `name="step <step.id>: <step.message>"`, `time="0"` |
+| Failing step | `<testcase>` + `<failure>` | `<failure message="<step.message>" type="<step.type>"><step.message></failure>`; increments `failures` |
+| Passing assertion | `<testcase .../>` | `classname="<scenarioId>"`, `name="assertion <assertion.type>: <assertion.message>"`, `time="0"` |
+| Failing assertion | `<testcase>` + `<failure>` | `<failure message="<assertion.message>" type="<assertion.type>"><assertion.message></failure>`; increments `failures` |
+| Scenario / execution error | `<testcase>` + `<error>` | Synthetic `<testcase classname="<scenarioId>" name="execution" time="0">` with `<error message="<error.message>" type="ExecutionError"><error.message></error>`; increments `errors` (not `failures`) and counts as `1` test |
+| Skipped scenario (`run-suite --fail-fast`) | `<testcase>` + `<skipped/>` | Synthetic `<testcase classname="<scenarioId>" name="execution" time="0"><skipped/></testcase>` inside a `<testsuite ... tests="1" failures="0" errors="0" skipped="1">`; counts as `1` test and `1` skipped |
+
+- **Expected ledger failures**: Negative-test scenarios (for example, `insufficient-xlm-balance`) where a Testnet operation fails with the expected ledger result code are marked `passed` by the ledger gateway and emitted as passing `<testcase .../>` elements with no `<failure>`.
+- **Escaping and sanitization**: All user-visible strings (`scenarioId`, step/assertion identifiers, types, and messages) are XML-escaped (`&`, `<`, `>`, `"`, `'`). Ephemeral Testnet secret seeds are never serialized into JUnit output.
+
+### Duration Semantics
+
+- Every `<testcase>` emits a fixed `time="0"` attribute (in seconds).
+- `<testsuites>` and `<testsuite>` elements do **not** emit `time` or `timestamp` attributes.
+- `time="0"` is a schema-compatibility placeholder so strict JUnit parsers accept the artifact while keeping output deterministic. Per-step, per-assertion, and per-scenario wall-clock durations are not currently measured in JUnit XML.
+- Do not use JUnit `time` values for Testnet latency tracking, slow-test alerts, or timing-based test splitting. Use your CI job step duration or JSON report timestamps when elapsed timing is needed.
+
+### Sanitized Examples
+
+All examples below use sanitized Testnet-only scenario names and messages with no secrets, Mainnet configuration, or real-value assets.
+
+#### Passing Scenario (`esure run xlm-payment --junit results.xml`)
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="esure" tests="3" failures="0" errors="0">
+  <testsuite name="xlm-payment" tests="3" failures="0" errors="0">
+    <testcase classname="xlm-payment" name="step fund-accounts: Test accounts funded." time="0"/>
+    <testcase classname="xlm-payment" name="step send-xlm: Confirmed." time="0"/>
+    <testcase classname="xlm-payment" name="assertion balanceChangedBy: Balance for recipient/xlm changed by 5." time="0"/>
+  </testsuite>
+</testsuites>
+```
+
+#### Step and Assertion Failures (with XML Escaping)
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="esure" tests="2" failures="2" errors="0">
+  <testsuite name="xlm-payment" tests="2" failures="2" errors="0">
+    <testcase classname="xlm-payment" name="step send-xlm: Transaction submission timed out &amp; failed" time="0">
+      <failure message="Transaction submission timed out &amp; failed" type="payment">Transaction submission timed out &amp; failed</failure>
+    </testcase>
+    <testcase classname="xlm-payment" name="assertion accountExists: Account does not exist &lt;timeout&gt;" time="0">
+      <failure message="Account does not exist &lt;timeout&gt;" type="accountExists">Account does not exist &lt;timeout&gt;</failure>
+    </testcase>
+  </testsuite>
+</testsuites>
+```
+
+#### Suite Run with Execution Error and `--fail-fast` Skipped Scenario
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="esure" tests="3" failures="0" errors="1" skipped="1">
+  <testsuite name="xlm-payment" tests="1" failures="0" errors="0">
+    <testcase classname="xlm-payment" name="step send-xlm: Confirmed." time="0"/>
+  </testsuite>
+  <testsuite name="issued-asset-payment" tests="1" failures="0" errors="1">
+    <testcase classname="issued-asset-payment" name="execution" time="0">
+      <error message="Friendbot could not be reached" type="ExecutionError">Friendbot could not be reached</error>
+    </testcase>
+  </testsuite>
+  <testsuite name="path-payment" tests="1" failures="0" errors="0" skipped="1">
+    <testcase classname="path-payment" name="execution" time="0"><skipped/></testcase>
+  </testsuite>
+</testsuites>
+```
+
+### Common CI Consumer Differences
+
+| CI Consumer | Upload / Publish Mechanism | Grouping & Status Display | Important Quirks with Esure JUnit Output |
+| --- | --- | --- | --- |
+| **GitHub Actions** | Third-party reporter action (e.g., `dorny/test-reporter`, `mikepenz/action-junit-report`) + `actions/upload-artifact` with `if: always()` | Groups by `testsuite name` or `classname` (both equal `scenarioId`); shows `<failure>`, `<error>`, and `<skipped/>` in Check Runs | No native JUnit UI; reporters typically need `permissions: checks: write`. Displays `0s` per test due to `time="0"`. |
+| **GitLab CI** | Native `artifacts:reports:junit` with `artifacts:when: always` | Groups by `testsuite name` and `classname`; counts both `<failure>` and `<error>` as failed, `<skipped/>` as skipped | `when: always` is required so failed CLI runs (exit `1`) still publish XML. Missing `time` on `<testsuite>` is tolerated; durations display as `0.00s`. |
+| **Jenkins** | JUnit Plugin (`junit 'results/*.xml'`) inside `post { always { ... } }` | Uses `classname` as class grouping; distinguishes Failures vs. Errors and tracks Skipped | Fails the post-step if no XML exists (e.g., `run-suite` pre-execution validation failure) unless `allowEmptyResults: true` is set. |
+| **CircleCI** | `store_test_results` pointing to a **directory** (e.g., `test-results/esure`) | Groups by `classname` and `name`; treats both `<failure>` and `<error>` as failed | Requires a directory containing `.xml` files, not a file path. `circleci tests split --split-by=timings` cannot balance tests meaningfully because `time="0"`. |
+| **Azure Pipelines** | `PublishTestResults@2` (`testResultsFormat: 'JUnit'`) with `condition: succeededOrFailed()` | Groups by `testsuite` / `classname`; counts `<failure>` and `<error>` as failed, `<skipped/>` as skipped | `condition: succeededOrFailed()` is required on exit `1`. Displays `0ms` duration for each test case. |
+
+#### GitHub Actions JUnit Example
+
+```yaml
+- name: Run Stellar Testnet suite
+  working-directory: ./esure-cli
+  run: |
+    mkdir -p ../test-results
+    node dist/cli.js run-suite xlm-payment issued-asset-payment \
+      --junit ../test-results/esure-junit.xml --overwrite
+
+- name: Upload JUnit XML artifact
+  if: always()
+  uses: actions/upload-artifact@v4
+  with:
+    name: esure-junit-results
+    path: test-results/esure-junit.xml
+```
+
+#### GitLab CI JUnit Example
+
+```yaml
+test-stellar:
+  image: node:20
+  stage: test
+  script:
+    - cd esure-cli
+    - npm ci
+    - npm run build
+    - node dist/cli.js run-suite xlm-payment issued-asset-payment --junit ../esure-junit.xml --overwrite
+  artifacts:
+    when: always
+    reports:
+      junit: esure-junit.xml
+```
+
+#### CircleCI JUnit Example
+
+```yaml
+- run:
+    name: Run Stellar Testnet suite
+    command: |
+      mkdir -p test-results/esure
+      cd esure-cli && node dist/cli.js run-suite xlm-payment issued-asset-payment \
+        --junit ../test-results/esure/results.xml --overwrite
+- store_test_results:
+    path: test-results
+```
+
+#### Jenkins JUnit Example
+
+```groovy
+stage('Stellar Testnet Suite') {
+  steps {
+    sh '''
+      mkdir -p test-results
+      cd esure-cli && node dist/cli.js run-suite xlm-payment issued-asset-payment \
+        --junit ../test-results/esure-junit.xml --overwrite
+    '''
+  }
+  post {
+    always {
+      junit allowEmptyResults: true, testResults: 'test-results/*.xml'
+    }
+  }
+}
+```
+
 ## Complete GitHub Actions Examples
 
 ### Single Scenario Test
