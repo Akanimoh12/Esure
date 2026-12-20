@@ -20,11 +20,11 @@ export function friendbotTimeoutError(failedStepId: string): SafeRunError {
 }
 
 export function horizonTimeoutError(
-  request: "transaction submission" | "account loading",
+  request: "transaction submission" | "account loading" | "transaction lookup",
 ): SafeRunError {
   const service = request === "transaction submission"
     ? "Horizon transaction submission"
-    : "Horizon account loading";
+    : request === "transaction lookup" ? "Horizon transaction lookup" : "Horizon account loading";
   return new SafeRunError({
     code: "HORIZON_UNAVAILABLE",
     message: `${service} timed out. ${TESTNET_RETRY_SUGGESTION}`,
@@ -37,6 +37,20 @@ export class RunCapacityError extends SafeRunError {
   constructor(message = "The runner is at capacity. Try again later.") {
     super({ code: "RUNNER_AT_CAPACITY", message, category: "capacity", retryable: true });
     this.name = "RunCapacityError";
+  }
+}
+
+/**
+ * Thrown when a run-start is rejected because the service is draining
+ * (graceful shutdown in progress).  Distinct from RunCapacityError so that
+ * callers can tell a temporary capacity limit from a permanent drain — the
+ * latter warrants a longer Retry-After and a different error code.
+ * Issue #223.
+ */
+export class RunDrainingError extends SafeRunError {
+  constructor() {
+    super({ code: "SERVER_DRAINING", message: "The server is shutting down. No new runs are accepted.", category: "capacity", retryable: true });
+    this.name = "RunDrainingError";
   }
 }
 
@@ -62,6 +76,18 @@ export class RunTimeoutError extends SafeRunError {
       retryable: true,
     });
     this.name = "RunTimeoutError";
+  }
+}
+
+export class OptimisticConcurrencyError extends SafeRunError {
+  constructor(runId: string) {
+    super({
+      code: "OPTIMISTIC_CONCURRENCY_CONFLICT",
+      message: `Run ${runId} was modified by another writer; the update was rejected.`,
+      category: "internal",
+      retryable: true,
+    });
+    this.name = "OptimisticConcurrencyError";
   }
 }
 
