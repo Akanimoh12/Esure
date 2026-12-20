@@ -4,7 +4,8 @@
   "private": true,
   "description": "Esure: Test with confidence. Build on Stellar.",
   "scripts": {
-    "check": "npm run check --workspace=esure-backend && npm run check --workspace=esure-frontend && npm run check --workspace=esure-cli"
+    "check": "npm run check --workspace=esure-backend && npm run check --workspace=esure-frontend && npm run check --workspace=esure-cli",
+    "sbom": "node scripts/generate-sbom.mjs --out-dir sbom-artifacts --verify"
   },
   "workspaces": [
     "esure-backend",
