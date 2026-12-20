@@ -345,6 +345,76 @@ describe("report comparison (Issue #48)", () => {
   });
 });
 
+describe("report comparison subject references (Issue #377)", () => {
+  const baseAssertion = {
+    type: "balanceEquals",
+    status: "passed",
+    expected: "100.0000000",
+    actual: "100.0000000",
+    message: "Balance matches.",
+  };
+
+  function makeRun(id: string, assertions: typeof baseAssertion[]): RunReport {
+    return {
+      ...run,
+      id,
+      assertions: assertions.map((a, i) => ({ ...a, subjectRef: `subj-${i}` })),
+      summary: { stepsPassed: 0, stepsFailed: 0, assertionsPassed: assertions.length, assertionsFailed: 0 },
+      error: undefined,
+    };
+  }
+
+  it("matches assertions by subjectRef across reports", () => {
+    const a = makeRun("run-a", [{ ...baseAssertion, subjectRef: "bal-1" }]);
+    const b = makeRun("run-b", [{ ...baseAssertion, subjectRef: "bal-1" }]);
+    const comp = compareReports(a, b);
+    expect(comp.assertions).toHaveLength(1);
+    expect(comp.assertions[0]?.key).toBe("bal-1");
+    expect(comp.assertions[0]?.statusChange).toBe("unchanged");
+    expect(comp.summary.assertionsUnchanged).toBe(1);
+  });
+
+  it("does not match assertions with different subjectRefs even when type matches", () => {
+    const a = makeRun("run-a", [{ ...baseAssertion, subjectRef: "bal-1" }]);
+    const b = makeRun("run-b", [{ ...baseAssertion, subjectRef: "bal-2" }]);
+    const comp = compareReports(a, b);
+    expect(comp.assertions).toHaveLength(2);
+    expect(comp.summary.assertionsRemoved).toBe(1);
+    expect(comp.summary.assertionsAdded).toBe(1);
+    expect(comp.summary.assertionsUnchanged).toBe(0);
+  });
+
+  it("flags evidenceChanged when expected/actual differ but status is unchanged", () => {
+    const a = makeRun("run-a", [{ ...baseAssertion, subjectRef: "bal-1", actual: "100.0000000" }]);
+    const b = makeRun("run-b", [{ ...baseAssertion, subjectRef: "bal-1", actual: "99.0000000" }]);
+    const comp = compareReports(a, b);
+    const entry = comp.assertions[0];
+    expect(entry?.evidenceChanged).toBe(true);
+    expect(entry?.statusChange).toBe("changed");
+    expect(comp.summary.assertionsChanged).toBe(1);
+  });
+
+  it("falls back to type#occurrence keys when subjectRef is absent", () => {
+    const a = {
+      ...run,
+      id: "run-a",
+      assertions: [{ ...baseAssertion }, { ...baseAssertion }],
+      summary: { stepsPassed: 0, stepsFailed: 0, assertionsPassed: 2, assertionsFailed: 0 },
+      error: undefined,
+    };
+    const b = {
+      ...run,
+      id: "run-b",
+      assertions: [{ ...baseAssertion, status: "failed" }],
+      summary: { stepsPassed: 0, stepsFailed: 0, assertionsPassed: 0, assertionsFailed: 1 },
+      error: undefined,
+    };
+    const comp = compareReports(a, b);
+    expect(comp.assertions.find((x) => x.key === "balanceEquals#0")?.statusChange).toBe("changed");
+    expect(comp.assertions.find((x) => x.key === "balanceEquals#1")?.statusChange).toBe("removed");
+  });
+});
+
 describe("report comparison property invariants (Issue #283)", () => {
   // Deterministic PRNG so generated reports are reproducible across runs.
   function mulberry32(seed: number): () => number {
