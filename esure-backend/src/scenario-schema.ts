@@ -53,6 +53,16 @@ export const scenarioSchemaV1 = {
         { type: "object", additionalProperties: false, required: ["id", "type", "account"], properties: { id, type: { const: "setIssuerFlags" }, account: id, authRequired: { type: "boolean" }, clawbackEnabled: { type: "boolean" } } },
         { type: "object", additionalProperties: false, required: ["id", "type", "account", "holder", "asset", "authorized"], properties: { id, type: { const: "setTrustlineAuthorization" }, account: id, holder: id, asset: id, authorized: { type: "boolean" } } },
         { type: "object", additionalProperties: false, required: ["id", "type", "account", "from", "asset", "amount"], properties: { id, type: { const: "clawback" }, account: id, from: id, asset: id, amount: positiveAmount } },
+        {
+          type: "object", additionalProperties: false,
+          required: ["id", "type", "sponsor", "sponsored"],
+          properties: { id, type: { const: "beginSponsoring" }, sponsor: id, sponsored: id },
+        },
+        {
+          type: "object", additionalProperties: false,
+          required: ["id", "type", "sponsored", "beginStep"],
+          properties: { id, type: { const: "endSponsoring" }, sponsored: id, beginStep: id },
+        },
       ] },
     },
     assertions: {
@@ -198,6 +208,18 @@ function validateReferences(scenario: ScenarioDefinition): void {
       if (!assets.has(step.asset)) issues.push(`step ${step.id} references unknown asset ${step.asset}`);
       else if (asset?.type === "native") issues.push(`step ${step.id} cannot claw back native XLM`);
       else if (accounts.has(step.account) && asset?.type === "issued" && asset.issuer !== step.account) issues.push(`step ${step.id} account ${step.account} must be the issuer of asset ${step.asset}`);
+    } else if (step.type === "beginSponsoring") {
+      if (!accounts.has(step.sponsor)) issues.push(`step ${step.id} references unknown sponsor account ${step.sponsor}`);
+      if (!accounts.has(step.sponsored)) issues.push(`step ${step.id} references unknown sponsored account ${step.sponsored}`);
+      if (accounts.has(step.sponsor) && accounts.has(step.sponsored) && step.sponsor === step.sponsored) issues.push(`step ${step.id} sponsor and sponsored must be different accounts`);
+    } else if (step.type === "endSponsoring") {
+      if (!accounts.has(step.sponsored)) issues.push(`step ${step.id} references unknown sponsored account ${step.sponsored}`);
+      if (!steps.has(step.beginStep)) issues.push(`step ${step.id} references unknown beginStep ${step.beginStep}`);
+      else {
+        const beginStep = scenario.steps.find((s) => s.id === step.beginStep);
+        if (beginStep?.type !== "beginSponsoring") issues.push(`step ${step.id} beginStep ${step.beginStep} must be a beginSponsoring step`);
+        else if (beginStep.sponsored !== step.sponsored) issues.push(`step ${step.id} sponsored account must match beginStep ${step.beginStep} sponsored account`);
+      }
     } else {
       if (!accounts.has(step.from)) issues.push(`step ${step.id} references unknown source account ${step.from}`);
       if (!accounts.has(step.to)) issues.push(`step ${step.id} references unknown destination account ${step.to}`);
