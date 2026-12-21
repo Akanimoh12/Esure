@@ -229,10 +229,24 @@ EOF
 
 ## CI Integration
 
-The CLI returns proper exit codes for use in CI pipelines:
+The CLI returns proper exit codes for use in CI pipelines.
 
-- `0`: Success (scenario passed or validation succeeded)
-- `1`: Failure (scenario failed, validation failed, or error occurred)
+### Exit code contract
+
+These codes are stable across commands. Scripts can rely on them.
+
+| Code | Meaning | Commands |
+| --- | --- | --- |
+| `0` | Success: input valid, run passed, reports equal, or help/version shown | all |
+| `1` | Failure: invalid input or arguments, failed step or assertion, network/execution error, or run timeout | all |
+| `2` | Reports differ (both reports were valid) | `report compare` |
+| `130` | Interrupted by SIGINT | `run`, `run-suite` |
+| `143` | Terminated by SIGTERM | `run`, `run-suite` |
+
+With `--output json`, argument errors are written to `stderr` as
+`{"error": {"code": "INVALID_ARGUMENT", "message": "..."}}` and still exit `1`.
+Command results stay on `stdout`, so a nonzero exit never mixes error text into
+the JSON result.
 
 ### GitHub Actions Example
 
