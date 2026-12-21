@@ -1,11 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { buildApp } from "../src/app.js";
-import { closeAfterDrain, type AppInstance } from "../src/app.js";
-import type { LedgerExecution, LedgerExecutionOptions, LedgerGateway, Scenario } from "../src/domain.js";
+import { buildApp, closeAfterDrain, type AppInstance } from "../src/app.js";
+import type { LedgerExecution, LedgerGateway, Scenario } from "../src/domain.js";
 import type { AppConfig } from "../src/config.js";
 import { SafeRunError } from "../src/errors.js";
 import { DatabaseUnavailableError } from "../src/database.js";
-import type { RunLifecycleLog } from "../src/run-service.js";
+import { RunService, type RunLifecycleLog } from "../src/run-service.js";
+import { InMemoryRunStore } from "../src/run-store.js";
+import { createScenarioRegistry } from "../src/scenarios.js";
 import { completeScenario } from "./fixtures.js";
 
 const config: AppConfig = {
@@ -16,6 +17,7 @@ const config: AppConfig = {
   friendbotUrl: "https://friendbot.stellar.org",
   runTimeoutMs: 5_000,
   stepTimeoutMs: 1_000,
+  shutdownTimeoutMs: 30_000,
   maxConcurrentRuns: 2,
   metricsEnabled: false,
   maxConcurrentFriendbotRequests: 5,
@@ -31,6 +33,8 @@ const config: AppConfig = {
   databaseConnectionTimeoutMs: 5_000,
   databaseQueryTimeoutMs: 5_000,
   databaseIdleTimeoutMs: 10_000,
+  idempotencyMaxEntries: 1_000,
+  idempotencyRetentionMs: 86_400_000,
 };
 
 const ledger: LedgerGateway = {
@@ -669,7 +673,7 @@ describe("graceful shutdown", () => {
       const pendingDrain = new Promise<void>(() => {});
       const persistenceClose = vi.fn(async () => {});
       const app = {
-        runs: { drain: () => pendingDrain },
+        runs: { drain: () => pendingDrain, cancelActive: vi.fn() },
         close: async () => { await persistenceClose(); },
       };
       const closing = closeAfterDrain(app, 100);
@@ -682,5 +686,61 @@ describe("graceful shutdown", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("idempotency store � capacity and expiry via injected clock", () => {
+  it("rejects new keys once idempotencyMaxEntries is reached", async () => {
+    const app = createApp({
+      config: { ...config, idempotencyMaxEntries: 1, idempotencyRetentionMs: 86_400_000 },
+    });
+
+    // First keyed request fills the single-slot store.
+    const first = await app.inject({
+      method: "POST",
+      url: "/api/v1/runs",
+      headers: { "idempotency-key": "key-first" },
+      payload: { scenarioId: "xlm-payment" },
+    });
+    expect(first.statusCode).toBe(202);
+
+    // Second distinct key hits capacity.
+    const second = await app.inject({
+      method: "POST",
+      url: "/api/v1/runs",
+      headers: { "idempotency-key": "key-second" },
+      payload: { scenarioId: "xlm-payment" },
+    });
+    expect(second.statusCode).toBe(503);
+    expect(second.json().error.code).toBe("IDEMPOTENCY_CAPACITY");
+  });
+
+  it("allows key reuse after the retention window elapses", async () => {
+    let now = 0;
+    const app = createApp({
+      config: { ...config, idempotencyMaxEntries: 1, idempotencyRetentionMs: 1_000 },
+      clock: () => now,
+    });
+
+    // Insert an entry.
+    const first = await app.inject({
+      method: "POST",
+      url: "/api/v1/runs",
+      headers: { "idempotency-key": "reuse-key" },
+      payload: { scenarioId: "xlm-payment" },
+    });
+    expect(first.statusCode).toBe(202);
+
+    // Advance clock past the retention window so the entry expires.
+    now = 1_001;
+
+    // The same key should now be treated as a new entry � the slot is free.
+    const second = await app.inject({
+      method: "POST",
+      url: "/api/v1/runs",
+      headers: { "idempotency-key": "reuse-key" },
+      payload: { scenarioId: "xlm-payment" },
+    });
+    expect(second.statusCode).toBe(202);
   });
 });

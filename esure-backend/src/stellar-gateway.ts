@@ -1,5 +1,7 @@
 import {
   Asset,
+  AuthClawbackEnabledFlag,
+  AuthRequiredFlag,
   BASE_FEE,
   Horizon,
   Keypair,
@@ -15,6 +17,7 @@ import type {
   LedgerExecutionOptions,
   LedgerGateway,
   ScenarioAssertion,
+  ScenarioAccount,
   ScenarioAsset,
   ScenarioStep,
   StepResult,
@@ -32,7 +35,25 @@ import { isTextMemo } from "./text-memo.js";
 
 export type { FriendbotRetryConfig };
 
+/** Issue #224: low-cardinality retry counter keyed by fixed service + outcome labels. */
+export interface GatewayRetryMetrics {
+  /** Total retry attempts (not initial attempts) by service. Excludes run/account IDs. */
+  retries: {
+    friendbot: { succeeded: number; exhausted: number };
+    horizon: { succeeded: number; exhausted: number };
+  };
+}
+
+/** Mutable retry counters shared by a gateway instance (issue #224). */
+export interface GatewayRetryCounters {
+  friendbotSucceeded: number;
+  friendbotExhausted: number;
+  horizonSucceeded: number;
+  horizonExhausted: number;
+}
+
 export interface StellarGatewayOptions {
+  maxConcurrentFriendbotRequests?: number;
   friendbotRetry?: FriendbotRetryConfig;
   horizonRetry?: HorizonRetryConfig;
   fetch?: typeof fetch;
@@ -41,6 +62,12 @@ export interface StellarGatewayOptions {
   fundingConcurrency?: number;
   /** Issue #83: injectable clock for deterministic step-timing tests. */
   clock?: Clock;
+  /**
+   * Issue #281: optional abort signal observed by retry backoff sleeps
+   * (Horizon retries). Lets tests abort during backoff without wall-clock
+   * sleeps. Production callers leave this unset.
+   */
+  retrySignal?: AbortSignal;
 }
 
 /** Issue #83: a clock abstraction so timing tests can avoid real delays. */
@@ -80,6 +107,8 @@ export const DEFAULT_HORIZON_RETRY_CONFIG = {
   maxDelayMs: 4_000,
   factor: 2,
 } as const;
+
+const DEFAULT_MAX_CONCURRENT_FRIENDBOT_REQUESTS = 5;
 
 export function calculateRetryDelay(
   attempt: number,
@@ -130,14 +159,35 @@ interface StepOutcome {
 export class StellarTestnetGateway implements LedgerGateway {
   readonly #server: Horizon.Server;
   readonly #options: StellarGatewayOptions;
+  /** Issue #224: low-cardinality retry counters. Never contain account or run IDs. */
+  readonly #retryCounters: GatewayRetryCounters = {
+    friendbotSucceeded: 0,
+    friendbotExhausted: 0,
+    horizonSucceeded: 0,
+    horizonExhausted: 0,
+  };
 
   constructor(
     horizonUrl: string,
     private readonly friendbotUrl: string,
     options: StellarGatewayOptions = {},
   ) {
+    const maxConcurrentFriendbotRequests = options.maxConcurrentFriendbotRequests ?? DEFAULT_MAX_CONCURRENT_FRIENDBOT_REQUESTS;
+    if (!Number.isInteger(maxConcurrentFriendbotRequests) || maxConcurrentFriendbotRequests < 1 || maxConcurrentFriendbotRequests > 50) {
+      throw new Error("MAX_CONCURRENT_FRIENDBOT_REQUESTS must be an integer between 1 and 50");
+    }
     this.#server = new Horizon.Server(horizonUrl);
-    this.#options = options;
+    this.#options = { ...options, maxConcurrentFriendbotRequests };
+  }
+
+  /** Issue #224: return a snapshot of retry counters with no connection or ID data. */
+  getRetryMetrics(): GatewayRetryMetrics {
+    return {
+      retries: {
+        friendbot: { succeeded: this.#retryCounters.friendbotSucceeded, exhausted: this.#retryCounters.friendbotExhausted },
+        horizon: { succeeded: this.#retryCounters.horizonSucceeded, exhausted: this.#retryCounters.horizonExhausted },
+      },
+    };
   }
 
   async execute(scenario: ValidatedScenario, options: LedgerExecutionOptions = {}): Promise<LedgerExecution> {
@@ -150,7 +200,7 @@ export class StellarTestnetGateway implements LedgerGateway {
     const funded = scenario.accounts.filter((account) => account.fund);
     if (funded.length) {
       await this.performRequiredStep("fund-accounts", "fundAccounts", options, steps, async (signal) => {
-        await this.fundAll(funded.map((account) => required(accounts, account.id)), signal, options.friendbotRetry);
+        await this.fundAccounts(funded, accounts, signal, options.friendbotRetry);
         return basicStep("fund-accounts", "fundAccounts", "Test accounts funded.");
       });
     }
@@ -192,7 +242,7 @@ export class StellarTestnetGateway implements LedgerGateway {
 
     for (const definition of scenario.assertions) {
       try {
-        const result = withSubjectRefs(await this.evaluateAssertion(definition, accounts, assets, outcomes, initialBalances, options), definition);
+        const result = withSubjectRefs(await this.evaluateAssertion(definition, accounts, assets, outcomes, initialBalances, steps, options), definition);
         recordAssertion(assertions, result, options);
       } catch (error) {
         throw normalizeStellarError(error, `assert-${definition.type}`);
@@ -226,6 +276,33 @@ export class StellarTestnetGateway implements LedgerGateway {
         buying: required(assets, definition.buyingAsset),
         amount: definition.amount,
         price: definition.price,
+      })]);
+      return transactionStep(definition.id, definition.type, response);
+    }
+    if (definition.type === "setIssuerFlags") {
+      let setMask = 0;
+      let clearMask = 0;
+      if (definition.authRequired !== undefined) (definition.authRequired ? (setMask |= AuthRequiredFlag) : (clearMask |= AuthRequiredFlag));
+      if (definition.clawbackEnabled !== undefined) (definition.clawbackEnabled ? (setMask |= AuthClawbackEnabledFlag) : (clearMask |= AuthClawbackEnabledFlag));
+      const response = await this.submit(required(accounts, definition.account), [Operation.setOptions({
+        ...(setMask && { setFlags: setMask }),
+        ...(clearMask && { clearFlags: clearMask }),
+      })]);
+      return transactionStep(definition.id, definition.type, response);
+    }
+    if (definition.type === "setTrustlineAuthorization") {
+      const response = await this.submit(required(accounts, definition.account), [Operation.setTrustLineFlags({
+        trustor: required(accounts, definition.holder).publicKey(),
+        asset: required(assets, definition.asset),
+        flags: { authorized: definition.authorized },
+      })]);
+      return transactionStep(definition.id, definition.type, response);
+    }
+    if (definition.type === "clawback") {
+      const response = await this.submit(required(accounts, definition.account), [Operation.clawback({
+        from: required(accounts, definition.from).publicKey(),
+        asset: required(assets, definition.asset),
+        amount: definition.amount,
       })]);
       return transactionStep(definition.id, definition.type, response);
     }
@@ -321,6 +398,13 @@ export class StellarTestnetGateway implements LedgerGateway {
         }
         return comparison(definition.type, canonicalDecimal(definition.limit), canonicalDecimal(actual), `Trustline limit for ${definition.account}/${definition.asset} matched ${canonicalDecimal(definition.limit)}.`);
       }
+      case "trustlineAuthorized": {
+        const actual = await executeBounded(`assert-${definition.type}`, options, async () => this.trustlineAuthorization(required(accounts, definition.account).publicKey(), required(assets, definition.asset)));
+        if (actual === null) {
+          return { type: definition.type, status: "failed", expected: definition.authorized, actual: null, message: `Trustline ${definition.account}/${definition.asset} does not exist; expected authorization ${definition.authorized}.` };
+        }
+        return comparison(definition.type, definition.authorized, actual, `Trustline ${definition.account}/${definition.asset} authorization matched ${definition.authorized}.`);
+      }
       case "feeAwareNativeBalanceDelta": {
         const before = required(initialBalances, balanceKey(definition.account, definition.asset));
         const after = await this.readBalanceOrZero(required(accounts, definition.account).publicKey(), required(assets, definition.asset), options, `assert-${definition.type}`);
@@ -353,45 +437,39 @@ export class StellarTestnetGateway implements LedgerGateway {
     }
   }
 
-  /**
-   * Issue #82: fund every account requiring Friendbot funding using a
-   * bounded work queue instead of an unbounded Promise.all. At most
-   * `fundingConcurrency` (default DEFAULT_FUNDING_CONCURRENCY) requests
-   * are in flight at once for this run. If any required funding operation
-   * fails, remaining siblings are cancelled (via an internal AbortSignal)
-   * rather than left to fund accounts that will never be used, and no
-   * promise is left unhandled: every worker is awaited through
-   * Promise.all.
-   */
-  private async fundAll(keypairs: Keypair[], signal: AbortSignal, retryOverrides?: FriendbotRetryConfig): Promise<void> {
-    if (!keypairs.length) return;
-    const concurrency = Math.max(1, this.#options.fundingConcurrency ?? DEFAULT_FUNDING_CONCURRENCY);
-    const queue = [...keypairs];
+  private async fundAccounts(
+    funded: ScenarioAccount[],
+    accounts: Map<string, Keypair>,
+    signal: AbortSignal,
+    retryOverrides?: FriendbotRetryConfig,
+  ): Promise<void> {
     const controller = new AbortController();
-    const combinedSignal = signal.aborted ? signal : AbortSignal.any([signal, controller.signal]);
+    const fundingSignal = AbortSignal.any([signal, controller.signal]);
+    const concurrency = this.#options.fundingConcurrency ?? this.#options.maxConcurrentFriendbotRequests ?? DEFAULT_MAX_CONCURRENT_FRIENDBOT_REQUESTS;
+    let nextAccount = 0;
     let firstError: unknown;
+    let failed = false;
 
-    const worker = async (): Promise<void> => {
-      while (!combinedSignal.aborted) {
-        const keypair = queue.shift();
-        if (!keypair) return;
+    const worker = async () => {
+      while (!fundingSignal.aborted) {
+        const account = funded[nextAccount++];
+        if (!account) return;
         try {
-          await this.fund(keypair, combinedSignal, retryOverrides);
+          await this.fund(required(accounts, account.id), fundingSignal, retryOverrides);
         } catch (error) {
-          if (firstError === undefined) firstError = error;
-          controller.abort();
+          if (!failed) {
+            failed = true;
+            firstError = error;
+            controller.abort(error);
+          }
           return;
         }
       }
     };
 
-    const workerCount = Math.min(concurrency, keypairs.length);
-    await Promise.all(Array.from({ length: workerCount }, () => worker()));
-    if (firstError !== undefined) throw firstError;
-    // An external abort (not caused by a sibling failure) may have stopped
-    // dequeuing before every account was funded. Surface that explicitly
-    // rather than silently reporting a successful funding step.
-    if (signal.aborted && queue.length) throw signal.reason ?? new Error("The operation was aborted.");
+    await Promise.all(Array.from({ length: Math.min(concurrency, funded.length) }, () => worker()));
+    if (failed) throw firstError;
+    if (signal.aborted) throw signal.reason ?? new Error("The operation was aborted.");
   }
 
   async fundAccount(
@@ -426,6 +504,7 @@ export class StellarTestnetGateway implements LedgerGateway {
       } catch (error) {
         if (signal?.aborted) throw error;
         if (attempt >= retryConfig.maxAttempts) {
+          this.#retryCounters.friendbotExhausted += 1;
           if (isTimeoutError(error)) throw friendbotTimeoutError("fund-accounts");
           throw new SafeRunError({
             code: "FRIENDBOT_UNAVAILABLE",
@@ -441,11 +520,14 @@ export class StellarTestnetGateway implements LedgerGateway {
       }
 
       if (response.ok) {
+        // Issue #224: a retry succeeded — count it only when attempt > 1.
+        if (attempt > 1) this.#retryCounters.friendbotSucceeded += 1;
         return;
       }
 
       const isRetryable = response.status === 429 || response.status >= 500;
       if (!isRetryable || attempt >= retryConfig.maxAttempts) {
+        if (attempt > 1) this.#retryCounters.friendbotExhausted += 1;
         if (response.status === 408 || response.status === 504) {
           throw friendbotTimeoutError("fund-accounts");
         }
@@ -473,7 +555,10 @@ export class StellarTestnetGateway implements LedgerGateway {
     ReturnType<typeof Operation.changeTrust> |
     ReturnType<typeof Operation.manageSellOffer> |
     ReturnType<typeof Operation.pathPaymentStrictReceive> |
-    ReturnType<typeof Operation.pathPaymentStrictSend>
+    ReturnType<typeof Operation.pathPaymentStrictSend> |
+    ReturnType<typeof Operation.setOptions> |
+    ReturnType<typeof Operation.setTrustLineFlags> |
+    ReturnType<typeof Operation.clawback>
   >, memo?: string) {
     const account = await this.withHorizonRetry(() => this.#server.loadAccount(source.publicKey()), "account loading");
     const timebounds = await this.withHorizonRetry(() => this.#server.fetchTimebounds(60), "transaction submission");
@@ -533,6 +618,20 @@ export class StellarTestnetGateway implements LedgerGateway {
     }
   }
 
+  /** Returns the trustline authorization state as a boolean, or null when the trustline (or account) does not exist. */
+  private async trustlineAuthorization(publicKey: string, asset: Asset): Promise<boolean | null> {
+    try {
+      const account = await this.withHorizonRetry(() => this.#server.loadAccount(publicKey), "account loading");
+      const found = account.balances.find((balance) => "asset_code" in balance && balance.asset_code === asset.getCode() && "asset_issuer" in balance && balance.asset_issuer === asset.getIssuer());
+      if (!found) return null;
+      const record = found as Record<string, unknown>;
+      return record.authorized === undefined ? true : record.authorized === true;
+    } catch (error) {
+      if (isNotFound(error)) return null;
+      throw error;
+    }
+  }
+
   private async withHorizonRetry<T>(
     operation: () => Promise<T>,
     request: "transaction submission" | "account loading" | "transaction lookup",
@@ -549,13 +648,18 @@ export class StellarTestnetGateway implements LedgerGateway {
 
     while (true) {
       try {
-        return await operation();
+        const result = await operation();
+        // Issue #224: if we retried at least once and eventually succeeded, count it.
+        if (retries > 0) this.#retryCounters.horizonSucceeded += 1;
+        return result;
       } catch (error) {
         if (!isRetryableHorizonError(error)) {
           if (isTimeoutError(error)) throw horizonTimeoutError(request);
           throw error;
         }
         if (retries >= config.maxRetries) {
+          // Issue #224: retries were attempted but all exhausted.
+          if (retries > 0) this.#retryCounters.horizonExhausted += 1;
           if (isTimeoutError(error)) throw horizonTimeoutError(request);
           throw new SafeRunError({
             code: "HORIZON_UNAVAILABLE",
@@ -566,7 +670,9 @@ export class StellarTestnetGateway implements LedgerGateway {
         }
         retries += 1;
         const delay = calculateRetryDelay(retries, config);
-        await sleepFn(delay);
+        // Issue #281: route backoff through the injected sleep so a
+        // controllable-clock harness can advance time deterministically.
+        await sleepFn(delay, this.#options.retrySignal);
       }
     }
   }
