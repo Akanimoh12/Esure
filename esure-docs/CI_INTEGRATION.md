@@ -567,6 +567,114 @@ workflows:
       - test-stellar
 ```
 
+## Idempotency, Replay, and Expiry
+
+The backend accepts an optional `Idempotency-Key` header on `POST /api/v1/runs`.
+When a key is supplied, the server records the request body hash alongside the
+key on first receipt and uses that record to control how identical or conflicting
+repeat requests are handled.
+
+### Replay — same key, same body
+
+If you POST the same `Idempotency-Key` with the same request body a second time,
+the server returns the **existing run** immediately without re-executing the
+scenario. The response status is `202 Accepted` (identical to a fresh submission)
+and the body contains the previously created run metadata. This lets CI jobs POST
+unconditionally after a network blip without accidentally running the scenario
+twice.
+
+### Conflict — same key, different body
+
+If you POST the same `Idempotency-Key` with a **different** request body (for
+example, a different scenario or different parameters), the server rejects the
+request with `409 Conflict` and error code `IDEMPOTENCY_CONFLICT`. Change the
+key to submit a new run with different parameters.
+
+### Expiry and capacity
+
+Idempotency entries live for **24 hours** from first receipt. After that window
+the key is treated as fresh and a new run is created on the next POST.
+
+The in-process store holds a maximum of **1 000 entries**. When that cap is
+reached, new POST requests that supply an `Idempotency-Key` are rejected with
+`503 Service Unavailable` and error code `IDEMPOTENCY_CAPACITY`. Requests
+without an `Idempotency-Key` are unaffected. Entries expire naturally over time,
+so the store drains itself without manual intervention.
+
+### Process-local scope
+
+The idempotency store is held in memory within a single server process. It is
+**not shared** across multiple instances. If you run more than one backend
+instance behind a load balancer, two requests with the same key may land on
+different instances and both execute. Restart the server and all entries are
+lost. Plan deployments accordingly: either route requests with the same key to
+the same instance, or accept that multi-instance environments do not deduplicate.
+
+### Interaction with run-report expiry
+
+Idempotency entries live for **24 hours**, but run reports are retained for only
+**1 hour** by default. If a CI job replays a request more than 1 hour after the
+original run, the idempotency layer still recognises the key and returns the
+original run metadata (`202` with the run ID). However, fetching the full report
+via `GET /api/v1/runs/{id}/report` will fail: `404` when the run record itself
+is no longer known (the default `RUN_RETENTION_MS` window has passed), or `409`
+when the run record still exists but is somehow not terminal. If your pipeline
+needs the report, fetch and persist it within the retention window; do not rely
+on a replay to retrieve it later.
+
+### Safe retry with a stable key
+
+Derive a stable UUID from the scenario ID and the UTC date so that re-runs of
+the same CI job on the same day replay rather than re-execute, while runs on
+different days start fresh:
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCENARIO_ID="xlm-payment"
+RUN_DATE=$(date -u +%Y-%m-%d)   # e.g. 2026-10-16
+
+# Derive a deterministic UUID-shaped key from scenario + date by slicing the
+# SHA-256 digest into RFC 4122 groups. The same input pair always yields the
+# same key, so retried submissions replay instead of re-executing.
+IDEMPOTENCY_KEY=$(printf '%s:%s' "$SCENARIO_ID" "$RUN_DATE" \
+  | sha256sum \
+  | awk '{print substr($1,1,8)"-"substr($1,9,4)"-4"substr($1,14,3)"-a"substr($1,18,3)"-"substr($1,21,12)}')
+
+RESPONSE=$(curl --silent --write-out '\n%{http_code}' \
+  -X POST "https://testnet.esure.example/api/v1/runs" \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: ${IDEMPOTENCY_KEY}" \
+  -d "{\"scenarioId\": \"${SCENARIO_ID}\"}")
+
+HTTP_BODY=$(echo "$RESPONSE" | head -n -1)
+HTTP_STATUS=$(echo "$RESPONSE" | tail -n 1)
+
+case "$HTTP_STATUS" in
+  202)
+    echo "✓ Run accepted (new or replayed). Run ID: $(echo "$HTTP_BODY" | jq -r '.id')"
+    ;;
+  409)
+    echo "✗ Idempotency conflict (same key, different body). Change the key to submit new parameters." >&2
+    exit 1
+    ;;
+  503)
+    echo "✗ Idempotency store is at capacity. Retry without a key or wait for entries to expire." >&2
+    exit 1
+    ;;
+  *)
+    echo "✗ Unexpected status ${HTTP_STATUS}." >&2
+    echo "$HTTP_BODY" >&2
+    exit 1
+    ;;
+esac
+```
+
+> [!NOTE]
+> All examples target Testnet only. Never submit Mainnet credentials or
+> scenario payloads to this endpoint.
+
 ## Best Practices
 
 ### 1. Validate Before Running
