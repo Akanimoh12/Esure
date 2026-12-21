@@ -8,6 +8,7 @@ import {
   canonicalDecimal,
   isExpectedMissingTrustlineError,
   matchesFailure,
+  minimumReserveStroops,
   normalizeStellarError,
   signalSleep,
   StellarTestnetGateway,
@@ -44,6 +45,40 @@ describe("balanceDeltaAssertion", () => {
 
   it("reports the actual delta when it differs", () => {
     expect(balanceDeltaAssertion("10", "14.5", "5", "ok")).toMatchObject({ status: "failed", actual: "4.5" });
+  });
+});
+
+describe("minimum reserve stroop arithmetic (#530)", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it("uses exact integer stroops at trustline and offer subentry boundaries", () => {
+    expect(minimumReserveStroops("5000000", 0)).toBe("10000000");
+    expect(minimumReserveStroops("5000000", 1)).toBe("15000000");
+    expect(minimumReserveStroops("5000000", 2)).toBe("20000000");
+    expect(minimumReserveStroops("999999999", 1000000)).toBe("1000001998999998");
+  });
+
+  it("checks Horizon subentry counts at each trustline and offer lifecycle checkpoint", async () => {
+    const counts = [1, 2, 1, 0];
+    vi.spyOn(Horizon.Server.prototype, "accounts").mockReturnValue({
+      accountId: () => ({ call: async () => ({ subentry_count: counts.shift()! }) }),
+    } as unknown as ReturnType<Horizon.Server["accounts"]>);
+    vi.spyOn(Horizon.Server.prototype, "loadAccount").mockImplementation(async (key) =>
+      Object.assign(new Account(key, "1"), { balances: [] }) as unknown as Awaited<ReturnType<Horizon.Server["loadAccount"]>>,
+    );
+    vi.spyOn(Horizon.Server.prototype, "fetchTimebounds").mockResolvedValue({ minTime: 0, maxTime: 2_000_000_000 });
+    vi.spyOn(Horizon.Server.prototype, "submitTransaction").mockImplementation(async () =>
+      ({ hash: "b".repeat(64), ledger: 400 }) as Horizon.HorizonApi.SubmitTransactionResponse,
+    );
+
+    const scenario = createScenarioRegistry().find("minimum-reserve-subentry-lifecycle")!;
+    scenario.accounts.forEach((account) => { account.fund = false; });
+    const result = await new StellarTestnetGateway("https://horizon.example", "https://friendbot.example").execute(scenario);
+    expect(result.assertions).toHaveLength(4);
+    expect(result.assertions.every((assertion) => assertion.status === "passed")).toBe(true);
+    expect(result.assertions.map((assertion) => (assertion.actual as Record<string, unknown>).minimumReserveStroops)).toEqual([
+      "15000000", "20000000", "15000000", "10000000",
+    ]);
   });
 });
 
