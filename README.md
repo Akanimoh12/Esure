@@ -98,7 +98,7 @@ scenario ID links to its definition file under the
 | `same-code-different-issuers` | Show asset identity is issuer-specific | Pass; balances stay separate |
 | `recovery-after-expected-failure` | Continue past an expected `op_no_trust` failure | Pass |
 | `path-payment` | XLM→EUR→USDC strict-receive with isolated liquidity | Pass |
-| `path-payment-direct` | XLM→USDC direct single-offer strict-receive | Pass; recipient gets exactly 5 USDC |
+| `path-payment-direct` | XLM→USDC direct single-offer strict-receive | Pass; recipient gets exactly 5 USDC, sender spends exactly 5 XLM plus the fee |
 | `path-payment-no-liquidity` | Path payment with no offers or funded issuer | Controlled `op_no_issuer` failure; recipient unchanged |
 | `path-payment-sendmax-exceeded` | Strict-receive with sendMax below required source amount | Controlled `op_too_few_offers` failure; balances unchanged |
 | `path-payment-strict-send-below-dest-min` | Strict-send whose route output is below destMin | Controlled `op_under_dest_min` failure; balances unchanged |
