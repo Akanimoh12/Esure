@@ -16,7 +16,7 @@ export type StepStatus = "passed" | "failed";
  *                           setTrustlineAuthorization, or clawback)
  *   - "failure-assertion" – at least one stepFailedWith assertion is present
  */
-export type ScenarioCategory = "payment" | "trust" | "offer" | "path-payment" | "issuer-controls" | "failure-assertion";
+export type ScenarioCategory = "payment" | "trust" | "offer" | "path-payment" | "issuer-controls" | "failure-assertion" | "sponsorship";
 
 export interface ScenarioSummary {
   id: string;
@@ -62,7 +62,19 @@ export type ScenarioStep =
   /** Issuer authorizes or revokes a holder trustline (setTrustlineFlags authorized). `account` must be the asset issuer. */
   | { id: string; type: "setTrustlineAuthorization"; account: string; holder: string; asset: string; authorized: boolean }
   /** Issuer claws back an issued-asset amount from a holder. `account` must be the asset issuer and must have enabled clawback. */
-  | { id: string; type: "clawback"; account: string; from: string; asset: string; amount: string };
+  | { id: string; type: "clawback"; account: string; from: string; asset: string; amount: string }
+  /**
+   * Sponsor begins reserve sponsorship for a subsequent operation sequence.
+   * The sponsoring account pays the base reserve for all entries created
+   * between this step and the paired `endSponsoring` step.
+   * Both steps must reference the same transaction (paired by `endStep`).
+   */
+  | { id: string; type: "beginSponsoring"; sponsor: string; sponsored: string }
+  /**
+   * Closes a reserve sponsorship block opened by a `beginSponsoring` step.
+   * `sponsored` must match the `sponsored` account in the paired begin step.
+   */
+  | { id: string; type: "endSponsoring"; sponsored: string; beginStep: string };
 
 export type ScenarioAssertion =
   | { type: "transactionMemoEquals"; step: string; memo: string }
