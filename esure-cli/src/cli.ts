@@ -1989,6 +1989,17 @@ export async function main(): Promise<number> {
         }
         return reportValidateCommand(args[1], options);
       }
+      if (args[0] === "compare") {
+        if (args.length !== 3) {
+          reportArgumentError(
+            "report compare requires exactly two report files",
+            "Usage: esure report compare <left.json> <right.json>",
+            options.output,
+          );
+          return 1;
+        }
+        return compareReportsCommand(args[1], args[2], options);
+      }
       reportArgumentError(
         `Unknown report sub-command "${args[0] ?? ""}"`,
         "Usage: esure report validate <file>",

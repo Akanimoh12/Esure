@@ -1578,3 +1578,83 @@ describe("#57 derive --version from package metadata", () => {
   });
 });
 
+
+// ─────────────────────────────────────────────────────────────────────────────
+// #494 — Exit code contract (esure-cli/README.md "Exit code contract")
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("#494 exit code contract", () => {
+  beforeEach(() => {
+    stdout = [];
+    stderr = [];
+    originalArgv = process.argv;
+    originalExitCode = process.exitCode;
+    process.exitCode = undefined;
+    vi.spyOn(console, "log").mockImplementation((...values: unknown[]) => {
+      stdout.push(values.join(" "));
+    });
+    vi.spyOn(console, "error").mockImplementation((...values: unknown[]) => {
+      stderr.push(values.join(" "));
+    });
+    mocks.list.mockReturnValue(catalog);
+    mocks.find.mockImplementation((id: string) => id === scenario.id ? structuredClone(scenario) : undefined);
+    mocks.createRegistry.mockReturnValue({ list: mocks.list, find: mocks.find });
+    mocks.execute.mockResolvedValue(passedExecution);
+    mocks.readFile.mockReset();
+    mocks.stat.mockReset();
+    mocks.stat.mockResolvedValue({ size: 100 });
+    mocks.fsStatSync.mockReturnValue({ size: 100 });
+  });
+
+  afterEach(() => {
+    process.argv = originalArgv;
+    process.exitCode = originalExitCode;
+    vi.restoreAllMocks();
+  });
+
+  it.each([
+    ["help", ["--help"]],
+    ["version", ["--version"]],
+    ["list", ["list"]],
+  ])("returns 0 for %s", async (_name, args) => {
+    expect(await invokeCli(...args)).toBe(0);
+  });
+
+  it("returns 0 for a valid scenario and 1 for an invalid one", async () => {
+    await withFile(validJson);
+    expect(await invokeCli("validate", "scenario.json")).toBe(0);
+    process.exitCode = undefined;
+    await withFile("{");
+    expect(await invokeCli("validate", "scenario.json")).toBe(1);
+  });
+
+  it("returns 0 for a passed run and 1 for a failed run", async () => {
+    expect(await invokeCli("run", scenario.id)).toBe(0);
+    process.exitCode = undefined;
+    mocks.execute.mockResolvedValue({
+      ...passedExecution,
+      assertions: [{ ...passedExecution.assertions[0], status: "failed", actual: false }],
+    });
+    expect(await invokeCli("run", scenario.id)).toBe(1);
+  });
+
+  it("returns 2 only when two valid reports differ", async () => {
+    mocks.readFile.mockResolvedValueOnce(JSON.stringify(runReport));
+    mocks.readFile.mockResolvedValueOnce(JSON.stringify({ ...runReport, id: "run-b", status: "failed" }));
+    expect(await invokeCli("report", "compare", "left.json", "right.json")).toBe(2);
+    process.exitCode = undefined;
+    mocks.readFile.mockResolvedValueOnce("{");
+    mocks.readFile.mockResolvedValueOnce(JSON.stringify(runReport));
+    expect(await invokeCli("report", "compare", "left.json", "right.json")).toBe(1);
+  });
+
+  it.each([
+    ["unknown command", ["bogus"]],
+    ["missing run target", ["run"]],
+    ["incomplete report compare", ["report", "compare", "left.json"]],
+  ])("returns 1 with a JSON INVALID_ARGUMENT envelope for %s", async (_name, args) => {
+    expect(await invokeCli(...args, "--output", "json")).toBe(1);
+    expect(stdout).toEqual([]);
+    expect(JSON.parse(stderr[0])).toEqual({ error: { code: "INVALID_ARGUMENT", message: expect.any(String) } });
+  });
+});
