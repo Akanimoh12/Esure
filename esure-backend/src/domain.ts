@@ -1,12 +1,31 @@
 export type RunStatus = "requested" | "validating" | "running" | "passed" | "failed";
 export type StepStatus = "passed" | "failed";
 
+/**
+ * Bounded set of operation categories derivable from a scenario's steps and
+ * assertions without executing it. This lets dashboard clients filter by
+ * category without re-parsing step/assertion lists or inferring meaning from
+ * free-text names and descriptions.
+ *
+ * Values:
+ *   - "payment"           – at least one payment step is present
+ *   - "trust"             – at least one changeTrust step is present
+ *   - "offer"             – at least one manageSellOffer step is present
+ *   - "path-payment"      – at least one pathPaymentStrictReceive or pathPaymentStrictSend step
+ *   - "issuer-controls"   – at least one issuer-flag step (setIssuerFlags,
+ *                           setTrustlineAuthorization, or clawback)
+ *   - "failure-assertion" – at least one stepFailedWith assertion is present
+ */
+export type ScenarioCategory = "payment" | "trust" | "offer" | "path-payment" | "issuer-controls" | "failure-assertion";
+
 export interface ScenarioSummary {
   id: string;
   version: number;
   name: string;
   description: string;
   contentHash: string;
+  /** Bounded categories derived from the scenario's validated operations and assertions (issue #230). */
+  categories: ScenarioCategory[];
 }
 
 export interface ScenarioAccount {
@@ -24,7 +43,26 @@ export type ScenarioStep =
   | { id: string; type: "payment"; from: string; to: string; asset: string; amount: string; memo?: string }
   | { id: string; type: "manageSellOffer"; account: string; sellingAsset: string; buyingAsset: string; amount: string; price: string }
   | { id: string; type: "pathPaymentStrictReceive"; from: string; to: string; sendAsset: string; sendMax: string; destAsset: string; destAmount: string; path: string[] }
-  | { id: string; type: "pathPaymentStrictSend"; from: string; to: string; sendAsset: string; sendAmount: string; destAsset: string; destMin: string; path: string[] };
+  | {
+      id: string;
+      type: "pathPaymentStrictSend";
+      from: string;
+      to: string;
+      sendAsset: string;
+      /** Exact amount of `sendAsset` debited from `from` (integer string in asset units). */
+      sendAmount: string;
+      destAsset: string;
+      /** Minimum acceptable amount of `destAsset` credited to `to` (integer string in asset units). */
+      destMin: string;
+      path: string[];
+      memo?: string;
+    }
+  /** Issuer sets or clears account-level authorization flags (AUTH_REQUIRED / AUTH_CLAWBACK_ENABLED). At least one flag must be present. */
+  | { id: string; type: "setIssuerFlags"; account: string; authRequired?: boolean; clawbackEnabled?: boolean }
+  /** Issuer authorizes or revokes a holder trustline (setTrustlineFlags authorized). `account` must be the asset issuer. */
+  | { id: string; type: "setTrustlineAuthorization"; account: string; holder: string; asset: string; authorized: boolean }
+  /** Issuer claws back an issued-asset amount from a holder. `account` must be the asset issuer and must have enabled clawback. */
+  | { id: string; type: "clawback"; account: string; from: string; asset: string; amount: string };
 
 export type ScenarioAssertion =
   | { type: "transactionMemoEquals"; step: string; memo: string }
@@ -33,6 +71,7 @@ export type ScenarioAssertion =
   | { type: "stepFailedWith"; step: string; transactionCode: string; operationCodes: string[] }
   | { type: "trustlineExists" | "trustlineMissing"; account: string; asset: string }
   | { type: "trustlineLimitEquals"; account: string; asset: string; limit: string }
+  | { type: "trustlineAuthorized"; account: string; asset: string; authorized: boolean }
   | { type: "accountExists" | "accountMissing"; account: string }
   | { type: "feeAwareNativeBalanceDelta"; account: string; asset: string; amount: string; step: string };
 
@@ -158,3 +197,6 @@ export interface LedgerExecutionOptions {
   onAssertion?: (assertion: AssertionResult) => void;
   friendbotRetry?: FriendbotRetryConfig;
 }
+
+/** Persisted or in-flight run record shape used by run stores and the run service. */
+export type RunRecord = RunReport;
