@@ -106,6 +106,18 @@ assertions:
     expect(scenario?.accounts).toHaveLength(4);
   });
 
+  it("loads the reserve lifecycle scenario with explicit checkpoints and protocol assumptions", () => {
+    const scenario = createScenarioRegistry().find("minimum-reserve-subentry-lifecycle");
+    expect(scenario?.steps.map((step) => step.id)).toEqual(["add-trustline", "issue-token", "add-offer", "remove-offer", "remove-trustline"]);
+    expect(scenario?.assertions).toEqual([
+      { type: "minimumReserveAtStep", account: "holder", step: "add-trustline", baseReserveStroops: "5000000", subentryCount: 1 },
+      { type: "minimumReserveAtStep", account: "holder", step: "add-offer", baseReserveStroops: "5000000", subentryCount: 2 },
+      { type: "minimumReserveAtStep", account: "holder", step: "remove-offer", baseReserveStroops: "5000000", subentryCount: 1 },
+      { type: "minimumReserveAtStep", account: "holder", step: "remove-trustline", baseReserveStroops: "5000000", subentryCount: 0 },
+    ]);
+    expect(scenario?.description).toContain("no sponsorship");
+  });
+
   it("loads the bundled sender missing-trustline scenario", () => {
     const scenario = createScenarioRegistry().find("sender-missing-trustline");
     expect(scenario?.accounts.map((account) => account.id)).toEqual(["issuer", "sender", "recipient"]);

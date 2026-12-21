@@ -64,6 +64,7 @@ export const scenarioSchemaV1 = {
         { type: "object", additionalProperties: false, required: ["type", "account", "asset", "limit"], properties: { type: { const: "trustlineLimitEquals" }, account: id, asset: id, limit: positiveAmount } },
         { type: "object", additionalProperties: false, required: ["type", "account"], properties: { type: { enum: ["accountExists", "accountMissing"] }, account: id } },
         { type: "object", additionalProperties: false, required: ["type", "account", "asset", "amount", "step"], properties: { type: { const: "feeAwareNativeBalanceDelta" }, account: id, asset: id, amount: signedAmount, step: id } },
+        { type: "object", additionalProperties: false, required: ["type", "account", "step", "baseReserveStroops", "subentryCount"], properties: { type: { const: "minimumReserveAtStep" }, account: id, step: id, baseReserveStroops: { type: "string", pattern: "^[1-9][0-9]{0,8}$" }, subentryCount: { type: "integer", minimum: 0, maximum: 1000000 } } },
       ] },
     },
   },
@@ -198,6 +199,12 @@ function validateAssertionReferences(assertion: ScenarioAssertion, accounts: Set
   if ("step" in assertion && !steps.has(assertion.step)) issues.push(`assertion ${assertion.type} references unknown step ${assertion.step}`);
   if (assertion.type === "transactionMemoEquals" && steps.has(assertion.step) && scenario.steps.find((step) => step.id === assertion.step)?.type !== "payment") {
     issues.push("assertion transactionMemoEquals must target a payment step");
+  }
+  if (assertion.type === "minimumReserveAtStep" && steps.has(assertion.step)) {
+    const target = scenario.steps.find((step) => step.id === assertion.step);
+    if (!target || (target.type !== "changeTrust" && target.type !== "manageSellOffer") || target.account !== assertion.account) {
+      issues.push("assertion minimumReserveAtStep must target a trustline or offer step for the same account");
+    }
   }
   if ((assertion.type === "trustlineExists" || assertion.type === "trustlineMissing") && scenario.assets.find((asset) => asset.id === assertion.asset)?.type === "native") {
     issues.push(`assertion ${assertion.type} cannot target native XLM`);
