@@ -41,10 +41,11 @@ jobs:
 
 Esure CLI returns proper exit codes for CI integration:
 
-- **0**: Success - All steps and assertions passed
-- **1**: Failure - One or more steps/assertions failed, validation error, or execution error
+- **0**: Success - All steps and assertions passed, or validation (`validate` / `report validate`) succeeded
+- **1**: Failure - One or more steps/assertions failed, validation error, invalid/oversized report, or execution error
 
-CI pipelines automatically fail when exit code is non-zero.
+CI pipelines automatically fail when exit code is non-zero. See
+[Offline Report Validation in CI](CI_INTEGRATION.md#offline-report-validation-in-ci) for report-specific exit behavior.
 
 ## JSON Output for Parsing
 
@@ -246,6 +247,280 @@ jobs:
             *-result.json
 ```
 
+## Offline Report Validation in CI
+
+Use `report validate` to verify exported single-run JSON reports against the
+maintained v1 run-report contract (`run-report-v1.json`) completely offline—no
+Stellar Testnet requests, no Friendbot calls, and no scenario execution.
+
+The validator enforces the Testnet-only product scope (`"network": "testnet"`),
+requires a `.json` file extension, and rejects files larger than 5 MiB
+(`5242880` bytes) before parsing.
+
+> [!NOTE]
+> `report validate` validates single-run JSON reports produced by
+> `run <target> --report-file <path>`, `run <target> --output json`, or backend
+> report exports. Suite summary files from `run-suite --report-file` and
+> pre-execution error envelopes (`{"status":"error",...}`) do not match the
+> single-run v1 report schema and are rejected with exit code `1`.
+
+### Copyable Validation Commands
+
+Run from the repository root after building `esure-cli`:
+
+```bash
+# Human-readable validation of a single exported report
+(cd esure-cli && node dist/cli.js report validate ../reports/xlm-payment-report.json)
+
+# Machine-readable JSON validation output
+(cd esure-cli && node dist/cli.js report validate ../reports/xlm-payment-report.json --output json)
+
+# Validate every exported JSON report in an artifacts directory
+shopt -s nullglob
+reports=(reports/*.json)
+if [ ${#reports[@]} -eq 0 ]; then
+  echo "No exported JSON reports found in reports/" >&2
+  exit 1
+fi
+for report in "${reports[@]}"; do
+  echo "Validating $report..."
+  (cd esure-cli && node dist/cli.js report validate "../$report" --output json) || exit 1
+done
+```
+
+### Report Validation Exit Behavior
+
+| Outcome | Exit code | Stream | Output |
+| --- | --- | --- | --- |
+| Valid report (human mode) | `0` | `stdout` | `✓ Report is valid` |
+| Valid report (`--output json`) | `0` | `stdout` | `{"valid": true, "reportId": "...", "scenarioId": "...", "status": "..."}` |
+| Missing/unreadable file, non-`.json` extension, > 5 MiB, malformed JSON, or schema/timestamp error | `1` | `stderr` | `Error: ...` with schema issue paths when applicable |
+
+A schema-valid report whose `"status"` is `"failed"` still exits `0` from
+`report validate` because the artifact structure itself is valid. If your CI
+gate must also fail on failed scenario runs, inspect `.status` from the
+`--output json` output or preserve the exit code of `node dist/cli.js run`.
+
+### Export, Validate Offline, and Upload Artifacts (GitHub Actions)
+
+This workflow exports a Testnet run report with `--report-file`, validates the
+exported artifact offline, and always uploads both the report and validation
+output for inspection:
+
+```yaml
+name: Stellar Report Export and Offline Validation
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  run-and-validate-report:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install and build Esure CLI
+        run: |
+          (cd esure-backend && npm ci --no-workspaces)
+          (cd esure-cli && npm ci --no-workspaces && npm run build)
+
+      - name: Run Testnet scenario and export report
+        id: run-scenario
+        continue-on-error: true
+        run: |
+          mkdir -p reports
+          (cd esure-cli && node dist/cli.js run xlm-payment \
+            --report-file ../reports/xlm-payment-report.json \
+            --overwrite)
+
+      - name: Validate exported report offline
+        if: always() && hashFiles('reports/xlm-payment-report.json') != ''
+        run: |
+          (cd esure-cli && node dist/cli.js report validate \
+            ../reports/xlm-payment-report.json \
+            --output json > ../reports/xlm-payment-validation.json)
+
+      - name: Upload report and validation artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stellar-testnet-reports
+          path: reports/*.json
+          retention-days: 7
+          if-no-files-found: warn
+
+      - name: Enforce scenario run status
+        if: steps.run-scenario.outcome != 'success'
+        run: exit 1
+```
+
+#### Offline-Only Artifact Validation Job
+
+When validating archived or previously downloaded report artifacts in a job
+without Stellar Testnet network access:
+
+```yaml
+  validate-archived-reports:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install and build Esure CLI
+        run: |
+          (cd esure-backend && npm ci --no-workspaces)
+          (cd esure-cli && npm ci --no-workspaces && npm run build)
+
+      - name: Download exported reports
+        uses: actions/download-artifact@v4
+        with:
+          name: stellar-testnet-reports
+          path: archived-reports
+
+      - name: Validate archived reports offline
+        run: |
+          for report in archived-reports/*-report.json; do
+            (cd esure-cli && node dist/cli.js report validate "../$report" --output json) || exit 1
+          done
+```
+
+Artifact handling guidelines:
+- Write reports to a dedicated directory (for example `reports/`) and pass `--overwrite` if a reusable runner path may already exist.
+- Upload artifacts with `if: always()` and bounded `retention-days` so failing validation outputs remain inspectable.
+- Exported reports contain only sanitized Testnet execution metadata—never store secret seeds or Mainnet credentials in report artifacts.
+
+### Sanitized Good and Bad Report Examples
+
+#### Valid (Good) Report Example
+
+Save as `reports/valid-testnet-report.json` (sanitized Testnet-only payload with
+placeholder hashes and no secret material):
+
+<!-- example:valid-report -->
+```json
+{
+  "id": "run-ci-001",
+  "scenarioId": "xlm-payment",
+  "scenarioVersion": 1,
+  "scenarioSchemaVersion": 1,
+  "scenarioContentHash": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+  "network": "testnet",
+  "status": "passed",
+  "createdAt": "2026-10-16T00:00:00.000Z",
+  "completedAt": "2026-10-16T00:00:10.000Z",
+  "expiresAt": "2026-10-17T00:00:10.000Z",
+  "steps": [
+    {
+      "id": "send-xlm",
+      "type": "payment",
+      "status": "passed",
+      "transactionHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "ledger": 12345,
+      "feeCharged": "100",
+      "message": "Payment confirmed."
+    }
+  ],
+  "assertions": [
+    {
+      "type": "balanceChangedBy",
+      "status": "passed",
+      "expected": "5",
+      "actual": "5",
+      "message": "Balance for recipient/xlm changed by 5."
+    }
+  ],
+  "summary": {
+    "stepsPassed": 1,
+    "stepsFailed": 0,
+    "assertionsPassed": 1,
+    "assertionsFailed": 0
+  }
+}
+```
+
+Command and expected output (`exit 0`):
+
+```bash
+cd esure-cli && node dist/cli.js report validate ../reports/valid-testnet-report.json --output json
+```
+
+<!-- example:valid-report-output -->
+```json
+{
+  "valid": true,
+  "reportId": "run-ci-001",
+  "scenarioId": "xlm-payment",
+  "status": "passed"
+}
+```
+
+#### Invalid (Bad) Report Example
+
+Save as `reports/invalid-testnet-report.json`. This sanitized example violates
+the report schema (`assertions[0].status` must be `"passed"` or `"failed"`, and
+`expiresAt` must be a valid ISO-8601 date-time). Non-`"testnet"` `network`
+values, unknown properties, non-canonical `feeCharged` strings (such as
+`"0100"`), malformed JSON, non-`.json` extensions, and files larger than 5 MiB
+are also rejected with exit code `1`:
+
+<!-- example:invalid-report -->
+```json
+{
+  "id": "run-ci-002",
+  "scenarioId": "xlm-payment",
+  "scenarioVersion": 1,
+  "scenarioSchemaVersion": 1,
+  "scenarioContentHash": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+  "network": "testnet",
+  "status": "passed",
+  "createdAt": "2026-10-16T00:00:00.000Z",
+  "expiresAt": "not-a-date",
+  "steps": [
+    {
+      "id": "send-xlm",
+      "type": "payment",
+      "status": "passed",
+      "message": "Payment confirmed."
+    }
+  ],
+  "assertions": [
+    {
+      "type": "balanceChangedBy",
+      "status": "skipped",
+      "expected": "5",
+      "actual": "5",
+      "message": "Balance check was skipped."
+    }
+  ],
+  "summary": {
+    "stepsPassed": 1,
+    "stepsFailed": 0,
+    "assertionsPassed": 1,
+    "assertionsFailed": 0
+  }
+}
+```
+
+Command and expected stderr (`exit 1`):
+
+```bash
+cd esure-cli && node dist/cli.js report validate ../reports/invalid-testnet-report.json --output json
+```
+
+```text
+Error: Run report is invalid.
+/assertions/0/status must be equal to one of the allowed values
+```
+
 ## GitLab CI Example
 
 ```yaml
@@ -291,6 +566,114 @@ workflows:
     jobs:
       - test-stellar
 ```
+
+## Idempotency, Replay, and Expiry
+
+The backend accepts an optional `Idempotency-Key` header on `POST /api/v1/runs`.
+When a key is supplied, the server records the request body hash alongside the
+key on first receipt and uses that record to control how identical or conflicting
+repeat requests are handled.
+
+### Replay — same key, same body
+
+If you POST the same `Idempotency-Key` with the same request body a second time,
+the server returns the **existing run** immediately without re-executing the
+scenario. The response status is `202 Accepted` (identical to a fresh submission)
+and the body contains the previously created run metadata. This lets CI jobs POST
+unconditionally after a network blip without accidentally running the scenario
+twice.
+
+### Conflict — same key, different body
+
+If you POST the same `Idempotency-Key` with a **different** request body (for
+example, a different scenario or different parameters), the server rejects the
+request with `409 Conflict` and error code `IDEMPOTENCY_CONFLICT`. Change the
+key to submit a new run with different parameters.
+
+### Expiry and capacity
+
+Idempotency entries live for **24 hours** from first receipt. After that window
+the key is treated as fresh and a new run is created on the next POST.
+
+The in-process store holds a maximum of **1 000 entries**. When that cap is
+reached, new POST requests that supply an `Idempotency-Key` are rejected with
+`503 Service Unavailable` and error code `IDEMPOTENCY_CAPACITY`. Requests
+without an `Idempotency-Key` are unaffected. Entries expire naturally over time,
+so the store drains itself without manual intervention.
+
+### Process-local scope
+
+The idempotency store is held in memory within a single server process. It is
+**not shared** across multiple instances. If you run more than one backend
+instance behind a load balancer, two requests with the same key may land on
+different instances and both execute. Restart the server and all entries are
+lost. Plan deployments accordingly: either route requests with the same key to
+the same instance, or accept that multi-instance environments do not deduplicate.
+
+### Interaction with run-report expiry
+
+Idempotency entries live for **24 hours**, but run reports are retained for only
+**1 hour** by default. If a CI job replays a request more than 1 hour after the
+original run, the idempotency layer still recognises the key and returns the
+original run metadata (`202` with the run ID). However, fetching the full report
+via `GET /api/v1/runs/{id}/report` will fail: `404` when the run record itself
+is no longer known (the default `RUN_RETENTION_MS` window has passed), or `409`
+when the run record still exists but is somehow not terminal. If your pipeline
+needs the report, fetch and persist it within the retention window; do not rely
+on a replay to retrieve it later.
+
+### Safe retry with a stable key
+
+Derive a stable UUID from the scenario ID and the UTC date so that re-runs of
+the same CI job on the same day replay rather than re-execute, while runs on
+different days start fresh:
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCENARIO_ID="xlm-payment"
+RUN_DATE=$(date -u +%Y-%m-%d)   # e.g. 2026-10-16
+
+# Derive a deterministic UUID-shaped key from scenario + date by slicing the
+# SHA-256 digest into RFC 4122 groups. The same input pair always yields the
+# same key, so retried submissions replay instead of re-executing.
+IDEMPOTENCY_KEY=$(printf '%s:%s' "$SCENARIO_ID" "$RUN_DATE" \
+  | sha256sum \
+  | awk '{print substr($1,1,8)"-"substr($1,9,4)"-4"substr($1,14,3)"-a"substr($1,18,3)"-"substr($1,21,12)}')
+
+RESPONSE=$(curl --silent --write-out '\n%{http_code}' \
+  -X POST "https://testnet.esure.example/api/v1/runs" \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: ${IDEMPOTENCY_KEY}" \
+  -d "{\"scenarioId\": \"${SCENARIO_ID}\"}")
+
+HTTP_BODY=$(echo "$RESPONSE" | head -n -1)
+HTTP_STATUS=$(echo "$RESPONSE" | tail -n 1)
+
+case "$HTTP_STATUS" in
+  202)
+    echo "✓ Run accepted (new or replayed). Run ID: $(echo "$HTTP_BODY" | jq -r '.id')"
+    ;;
+  409)
+    echo "✗ Idempotency conflict (same key, different body). Change the key to submit new parameters." >&2
+    exit 1
+    ;;
+  503)
+    echo "✗ Idempotency store is at capacity. Retry without a key or wait for entries to expire." >&2
+    exit 1
+    ;;
+  *)
+    echo "✗ Unexpected status ${HTTP_STATUS}." >&2
+    echo "$HTTP_BODY" >&2
+    exit 1
+    ;;
+esac
+```
+
+> [!NOTE]
+> All examples target Testnet only. Never submit Mainnet credentials or
+> scenario payloads to this endpoint.
 
 ## Best Practices
 

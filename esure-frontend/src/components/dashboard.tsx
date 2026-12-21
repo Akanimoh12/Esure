@@ -72,6 +72,10 @@ function getFavorites(): Set<string> {
 }
 
 export type ScenarioFilter = "all" | "xlm" | "issued-asset" | "expected-failure" | "favorites";
+export type ReportFilter = "all" | "failed";
+export type SortOrder = "name-asc" | "name-desc" | "id-asc";
+
+export const TERMINAL_STATUSES: Set<RunReport["status"]> = new Set(["passed", "failed"]);
 
 export const FILTER_OPTIONS: { key: ScenarioFilter; label: string }[] = [
   { key: "all", label: "All" },
@@ -180,6 +184,8 @@ export function Dashboard() {
   // #42 — ARIA live region: tracks last announcement to deduplicate
   const [liveAnnouncement, setLiveAnnouncement] = useState<string>("");
   const lastAnnouncedRef = useRef<string>("");
+  const prevCatalogueErrorRef = useRef<string | null>(null);
+  const prevPollingErrorRef = useRef<string | null>(null);
 
   // Search state — preserved while a run is in progress (#29)
   const [searchQuery, setSearchQuery] = useState<string>("");
@@ -402,7 +408,7 @@ export function Dashboard() {
     if (!currentStatus || currentStatus === prev) return;
     const scenarioName = run ? (scenarios.find((s) => s.id === run.scenarioId)?.name ?? run.scenarioId) : "";
     let message = "";
-    if (prev === null && currentStatus && !terminalStatuses.has(currentStatus)) {
+    if (prev === null && currentStatus && !TERMINAL_STATUSES.has(currentStatus)) {
       message = `Run started for scenario ${scenarioName}.`;
     } else if (currentStatus === "passed") {
       message = `Run passed for scenario ${scenarioName}.`;
@@ -412,11 +418,25 @@ export function Dashboard() {
         : "Check the report for details.";
       message = `Run failed for scenario ${scenarioName}. ${failSummary}`;
     }
+    // Catalogue recovery: scenarios were previously unavailable and now loaded.
+    if (prevCatalogueErrorRef.current && catalogueError === null && scenarios.length > 0) {
+      message = `Catalogue recovered. ${scenarios.length} scenarios available.`;
+      prevCatalogueErrorRef.current = null;
+    } else if (catalogueError !== null) {
+      prevCatalogueErrorRef.current = catalogueError;
+    }
+    // Polling recovery: run monitoring was previously failing and now succeeds.
+    if (prevPollingErrorRef.current && pollingError === null && consecutiveFailures === 0 && run) {
+      message = `Run monitoring resumed for scenario ${run.scenarioId}.`;
+      prevPollingErrorRef.current = null;
+    } else if (pollingError !== null || consecutiveFailures > 0) {
+      prevPollingErrorRef.current = pollingError ?? `Polling failure ${consecutiveFailures}`;
+    }
     if (message && message !== lastAnnouncedRef.current) {
       lastAnnouncedRef.current = message;
       setLiveAnnouncement(message);
     }
-  }, [run, scenarios]);
+  }, [run, scenarios, catalogueError, pollingError, consecutiveFailures]);
 
   const loadScenarios = useCallback(() => {
     let active = true;
@@ -465,7 +485,7 @@ export function Dashboard() {
   }, [filteredScenarios, selectedId]);
 
   useEffect(() => {
-    if (!run || isOffline || isBrowserOffline || !navigator.onLine || terminalStatuses.has(run.status)) return;
+    if (!run || isOffline || isBrowserOffline || !navigator.onLine || TERMINAL_STATUSES.has(run.status)) return;
     const reconnectRead = reconnectedRef.current;
     if (consecutiveFailures >= 5 && !reconnectRead) return; // Exhausted retries
 
@@ -559,7 +579,7 @@ export function Dashboard() {
   // #201 — Save terminal runs to recent-run history
   const prevRunIdRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!run || !terminalStatuses.has(run.status)) return;
+    if (!run || !TERMINAL_STATUSES.has(run.status)) return;
     if (prevRunIdRef.current === run.id) return;
     prevRunIdRef.current = run.id;
     const entry: RecentRunEntry = { id: run.id, scenarioId: run.scenarioId, timestamp: Date.now() };
@@ -1099,7 +1119,7 @@ export function Dashboard() {
                     </button>
                   ))}
                 </div>
-                {terminalStatuses.has(run.status) && (
+                {TERMINAL_STATUSES.has(run.status) && (
                   <button type="button" className="print-button" onClick={() => window.print()}>
                     Print report
                   </button>

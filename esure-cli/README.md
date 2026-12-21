@@ -31,9 +31,14 @@ node ./dist/cli.js validate ./my-scenario.json
 ### Validate an archived JSON report offline
 
 ```bash
-npx esure report validate ./run-report.json
-npx esure report validate ./run-report.json --output json
+node ./dist/cli.js report validate ./run-report.json
+node ./dist/cli.js report validate ./run-report.json --output json
 ```
+
+For complete CI workflow examples, exit behavior, artifact handling, and
+sanitized good/bad report payloads, see the
+[Offline Report Validation in CI](../esure-docs/CI_INTEGRATION.md#offline-report-validation-in-ci)
+guide.
 
 ### Validate scenario input from a PowerShell pipeline
 
@@ -187,8 +192,10 @@ execution results, so store them according to your project's artifact policy.
 ```bash
 mkdir -p reports
 timestamp=$(date -u +%Y%m%dT%H%M%SZ)
+report_path="reports/${timestamp}-issued-asset-payment.json"
 node ./dist/cli.js run issued-asset-payment \
-  --report-file "reports/${timestamp}-issued-asset-payment.json"
+  --report-file "$report_path"
+node ./dist/cli.js report validate "$report_path" --output json
 ```
 
 ### Validate staged custom scenarios before committing
@@ -222,10 +229,24 @@ EOF
 
 ## CI Integration
 
-The CLI returns proper exit codes for use in CI pipelines:
+The CLI returns proper exit codes for use in CI pipelines.
 
-- `0`: Success (scenario passed or validation succeeded)
-- `1`: Failure (scenario failed, validation failed, or error occurred)
+### Exit code contract
+
+These codes are stable across commands. Scripts can rely on them.
+
+| Code | Meaning | Commands |
+| --- | --- | --- |
+| `0` | Success: input valid, run passed, reports equal, or help/version shown | all |
+| `1` | Failure: invalid input or arguments, failed step or assertion, network/execution error, or run timeout | all |
+| `2` | Reports differ (both reports were valid) | `report compare` |
+| `130` | Interrupted by SIGINT | `run`, `run-suite` |
+| `143` | Terminated by SIGTERM | `run`, `run-suite` |
+
+With `--output json`, argument errors are written to `stderr` as
+`{"error": {"code": "INVALID_ARGUMENT", "message": "..."}}` and still exit `1`.
+Command results stay on `stdout`, so a nonzero exit never mixes error text into
+the JSON result.
 
 ### GitHub Actions Example
 
@@ -293,16 +314,20 @@ Validates a scenario file without executing it.
 
 ### `esure report validate <file>`
 
-Validates an archived JSON run report against the backend's maintained report
-contract without network access or scenario execution. Files larger than 5 MiB
-are rejected.
+Validates an archived JSON run report against the backend's maintained
+Testnet-only report contract without network access or scenario execution.
+Only `.json` files are accepted, and files larger than 5 MiB (`5242880` bytes)
+are rejected before parsing.
 
 **Options:**
-- `--output json`: Output the validation result in JSON format
+- `--output json`: Output the validation result (`{"valid": true, "reportId": "...", "scenarioId": "...", "status": "..."}`) in JSON format
 
 **Exit codes:**
-- `0`: Valid report
-- `1`: Invalid, unreadable, unsupported, or oversized report
+- `0`: Valid report (including schema-valid reports whose `"status"` is `"failed"`)
+- `1`: Invalid, unreadable, unsupported, malformed, or oversized report (error details written to `stderr`)
+
+See [Offline Report Validation in CI](../esure-docs/CI_INTEGRATION.md#offline-report-validation-in-ci)
+for copyable CI pipelines, artifact handling, and sanitized good/bad examples.
 
 ### `esure run <target>`
 

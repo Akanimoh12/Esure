@@ -405,6 +405,7 @@ export function compareReports(a: RunReport, b: RunReport): ReportComparison {
   // alongside the key so assertion types containing "#" cannot corrupt it.
   function buildAssertionKeyMap(assertions: AssertionResult[]) {
     const keyMap = new Map<string, { type: string; assertion: AssertionResult }>();
+    const refMap = new Map<string, AssertionResult[]>();
     const counts = new Map<string, number>();
 
     for (const assertion of assertions) {

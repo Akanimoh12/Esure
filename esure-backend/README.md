@@ -42,7 +42,9 @@ graceful shutdown to 30 seconds, and concurrent execution to two runs. The
 shutdown deadline can be configured from 1 to 120 seconds with
 `SHUTDOWN_TIMEOUT_MS`. Request rates, in-memory retention, body size, and
 concurrency are configurable through the bounded values documented in
-`.env.example`.
+`.env.example`; the complete defaults, ranges, and secret-handling rules for
+every variable live in the
+[environment variable reference](../esure-docs/CONFIGURATION.md).
 
 ## Initial endpoints
 
