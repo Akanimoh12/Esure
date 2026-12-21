@@ -85,7 +85,8 @@ export type ScenarioAssertion =
   | { type: "trustlineLimitEquals"; account: string; asset: string; limit: string }
   | { type: "trustlineAuthorized"; account: string; asset: string; authorized: boolean }
   | { type: "accountExists" | "accountMissing"; account: string }
-  | { type: "feeAwareNativeBalanceDelta"; account: string; asset: string; amount: string; step: string };
+  | { type: "feeAwareNativeBalanceDelta"; account: string; asset: string; amount: string; step: string }
+  | { type: "minimumReserveAtStep"; account: string; step: string; baseReserveStroops: string; subentryCount: number };
 
 export interface ScenarioDefinition {
   schemaVersion: 1;

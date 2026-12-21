@@ -204,6 +204,27 @@ assertions:
     expect(scenario?.accounts).toHaveLength(4);
   });
 
+  it("loads the reserve lifecycle scenario with explicit checkpoints and protocol assumptions", () => {
+    const scenario = createScenarioRegistry().find("minimum-reserve-subentry-lifecycle");
+    expect(scenario?.steps.map((step) => step.id)).toEqual(["add-trustline", "issue-token", "add-offer", "remove-offer", "remove-trustline"]);
+    expect(scenario?.assertions).toEqual([
+      { type: "minimumReserveAtStep", account: "holder", step: "add-trustline", baseReserveStroops: "5000000", subentryCount: 1 },
+      { type: "minimumReserveAtStep", account: "holder", step: "add-offer", baseReserveStroops: "5000000", subentryCount: 2 },
+      { type: "minimumReserveAtStep", account: "holder", step: "remove-offer", baseReserveStroops: "5000000", subentryCount: 1 },
+      { type: "minimumReserveAtStep", account: "holder", step: "remove-trustline", baseReserveStroops: "5000000", subentryCount: 0 },
+    ]);
+    expect(scenario?.description).toContain("no sponsorship");
+  });
+
+  it("loads the bundled sender missing-trustline scenario", () => {
+    const scenario = createScenarioRegistry().find("sender-missing-trustline");
+    expect(scenario?.accounts.map((account) => account.id)).toEqual(["issuer", "sender", "recipient"]);
+    expect(scenario?.steps.some((step) => step.type === "changeTrust" && step.account === "sender")).toBe(false);
+    expect(scenario?.steps.at(-1)).toMatchObject({ type: "payment", from: "sender", to: "recipient", asset: "test-usd" });
+    expect(scenario?.assertions).toEqual(
+      expect.arrayContaining([
+        { type: "stepFailedWith", step: "send-testusd-without-trustline", transactionCode: "tx_failed", operationCodes: ["op_src_no_trust"] },
+        { type: "balanceEquals", account: "recipient", asset: "test-usd", amount: "50" },
   it("loads the bundled path payment fixture that fails without a destination trustline", () => {
     const scenario = createScenarioRegistry().find("path-payment-missing-trustline");
     expect(scenario).toMatchObject({

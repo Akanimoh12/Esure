@@ -117,9 +117,13 @@ export const DEFAULT_HORIZON_RETRY_CONFIG = {
   factor: 2,
 } as const;
 
-/** Issue #4: default per-request deadline for every individual Horizon call. */
-export const DEFAULT_REQUEST_TIMEOUT_MS = 20_000;
-
+/** Stellar minimum balance is (2 + subentries) times the protocol base reserve. */
+export function minimumReserveStroops(baseReserveStroops: string, subentryCount: number): string {
+  if (!/^[1-9][0-9]{0,8}$/.test(baseReserveStroops) || !Number.isSafeInteger(subentryCount) || subentryCount < 0) {
+    throw new Error("Invalid minimum reserve inputs.");
+  }
+  return (BigInt(baseReserveStroops) * (2n + BigInt(subentryCount))).toString();
+}
 const DEFAULT_MAX_CONCURRENT_FRIENDBOT_REQUESTS = 5;
 
 export function calculateRetryDelay(
@@ -208,6 +212,7 @@ export class StellarTestnetGateway implements LedgerGateway {
     const steps: StepResult[] = [];
     const assertions: AssertionResult[] = [];
     const outcomes = new Map<string, StepOutcome>();
+    const reserveSnapshots = new Map<string, number | Error>();
 
     const funded = scenario.accounts.filter((account) => account.fund);
     if (funded.length) {
@@ -236,6 +241,18 @@ export class StellarTestnetGateway implements LedgerGateway {
         const timed = withTiming(result, startedAt, startMark, clock);
         const outcome = { result: timed, succeeded: true } satisfies StepOutcome;
         outcomes.set(definition.id, outcome);
+        for (const assertion of scenario.assertions) {
+          if (assertion.type !== "minimumReserveAtStep" || assertion.step !== definition.id) continue;
+          const accountId = required(accounts, assertion.account).publicKey();
+          try {
+            const record = await executeBounded(`reserve-${definition.id}`, options, async () =>
+              this.withHorizonRetry(() => this.#server.accounts().accountId(accountId).call(), "reserve checkpoint lookup"));
+            if (!Number.isInteger(record.subentry_count) || record.subentry_count < 0) throw new Error("Horizon reserve checkpoint is missing a valid subentry count.");
+            reserveSnapshots.set(`${definition.id}:${assertion.account}`, record.subentry_count);
+          } catch {
+            reserveSnapshots.set(`${definition.id}:${assertion.account}`, new Error("Horizon reserve checkpoint could not be read."));
+          }
+        }
         recordStep(steps, timed, options);
       } catch (error) {
         const safe = normalizeStellarError(error, definition.id);
@@ -254,6 +271,7 @@ export class StellarTestnetGateway implements LedgerGateway {
 
     for (const definition of scenario.assertions) {
       try {
+        const result = withSubjectRefs(await this.evaluateAssertion(definition, accounts, assets, outcomes, initialBalances, steps, reserveSnapshots, options), definition);
         const result = withSubjectRefs(await this.evaluateAssertion(definition, accounts, assets, outcomes, initialBalances, steps, options), definition);
         recordAssertion(assertions, result, options);
       } catch (error) {
@@ -370,6 +388,7 @@ export class StellarTestnetGateway implements LedgerGateway {
     outcomes: Map<string, StepOutcome>,
     initialBalances: Map<string, string>,
     steps: StepResult[],
+    reserveSnapshots: Map<string, number | Error>,
     options: LedgerExecutionOptions,
   ): Promise<AssertionResult> {
     switch (definition.type) {
@@ -452,6 +471,16 @@ export class StellarTestnetGateway implements LedgerGateway {
         const actualEvidence: Record<string, unknown> = { delta: stroopsToDecimal(actualDeltaStroops), fee: feeStroops !== undefined ? stroopsToDecimal(feeStroops) : null };
         const passed = actualDeltaStroops === expectedTotalStroops;
         return { type: definition.type, status: passed ? "passed" : "failed", expected: expectedEvidence, actual: actualEvidence, message: passed ? `Fee-aware native balance delta for ${definition.account}/${definition.asset} matched.` : `Expected delta ${stroopsToDecimal(expectedTotalStroops)} (amount ${canonicalDecimal(definition.amount)}, fee ${feeStroops !== undefined ? stroopsToDecimal(feeStroops) : "unknown"}), received ${stroopsToDecimal(actualDeltaStroops)}.` };
+      }
+      case "minimumReserveAtStep": {
+        const actualSubentries = required(reserveSnapshots, `${definition.step}:${definition.account}`);
+        if (actualSubentries instanceof Error) throw actualSubentries;
+        const expected = minimumReserveStroops(definition.baseReserveStroops, definition.subentryCount);
+        const actual = minimumReserveStroops(definition.baseReserveStroops, actualSubentries);
+        return comparison(definition.type,
+          { baseReserveStroops: definition.baseReserveStroops, subentryCount: definition.subentryCount, minimumReserveStroops: expected },
+          { baseReserveStroops: definition.baseReserveStroops, subentryCount: actualSubentries, minimumReserveStroops: actual },
+          `Minimum reserve at ${definition.step} used the stated ${definition.baseReserveStroops} stroop base reserve and Horizon subentry count ${actualSubentries}.`);
       }
     }
   }
