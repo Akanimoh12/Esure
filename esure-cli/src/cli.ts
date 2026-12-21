@@ -14,6 +14,7 @@ import { SafeRunError } from "@esure/backend/src/errors.js";
 import { parse as parseYaml } from "yaml";
 import type { ValidatedScenario } from "@esure/backend/src/domain.js";
 import type { LedgerExecution, LedgerExecutionOptions } from "@esure/backend/src/domain.js";
+export { escapeXml, renderJunitCase, sanitizeJunitDiagnostic, MAX_JUNIT_DIAGNOSTIC_BYTES } from "./junit.js";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Version resolution (#57)

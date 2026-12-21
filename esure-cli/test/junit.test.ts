@@ -4,12 +4,38 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { escapeXml, generateJunitXml } from "../src/cli.js";
+import { escapeXml, generateJunitXml, renderJunitCase, sanitizeJunitDiagnostic } from "../src/cli.js";
 
 const execFileAsync = promisify(execFile);
 const cliPath = resolve(__dirname, "../dist/cli.js");
 
 describe("JUnit XML export (#60)", () => {
+  describe("opt-in bounded diagnostics (#528)", () => {
+    it("omits diagnostic detail by default and includes sanitized details only when enabled", () => {
+      const detail = `Horizon error seed=S${"A".repeat(55)} API_KEY=private-value timeout`;
+      const testCase = { classname: "run", name: "payment", type: "payment", status: "failed" as const, message: "Payment failed", diagnostic: detail };
+      expect(renderJunitCase(testCase)).not.toContain("timeout");
+      const captured = renderJunitCase(testCase, true);
+      expect(captured).toContain("timeout");
+      expect(captured).not.toContain(`S${"A".repeat(55)}`);
+      expect(captured).not.toContain("private-value");
+      expect(captured).toContain("[REDACTED]");
+    });
+
+    it("truncates on a UTF-8 byte boundary within the configured limit", () => {
+      const diagnostic = sanitizeJunitDiagnostic("é🙂".repeat(5_000), 128);
+      expect(new TextEncoder().encode(diagnostic).byteLength).toBeLessThanOrEqual(128);
+      expect(diagnostic).toContain("[truncated]");
+    });
+
+    it("redacts secret-like labels and never reads environment values", () => {
+      const diagnostic = sanitizeJunitDiagnostic("seed: abc123 authorization=Bearer-secret; normal detail");
+      expect(diagnostic).not.toContain("abc123");
+      expect(diagnostic).not.toContain("Bearer-secret");
+      expect(diagnostic).toContain("normal detail");
+    });
+  });
+
   describe("Unit tests for XML generation", () => {
     it("escapes special characters correctly in names and messages", () => {
       const unsafe = `Text with & and <tag> and "quotes" and 'apostrophes'`;
