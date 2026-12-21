@@ -340,6 +340,9 @@ Executes a scenario on Stellar Testnet.
 **Options:**
 - `--output, -o json`: Output execution report in JSON format
 - `--timeout-ms <ms>`: Overall run timeout in milliseconds (default: 120000)
+- `--report-file <path>`: Write a JSON run report artifact
+- `--junit <path>`: Write a JUnit XML artifact (alias: `--junit-file <path>`)
+- `--overwrite`: Allow overwriting existing report or JUnit artifact files
 - `--ascii`: Use ASCII status markers (PASS/FAIL) instead of Unicode glyphs
 
 **Exit codes:**
@@ -362,7 +365,8 @@ Runs multiple scenarios sequentially. Targets can be bundled scenario IDs or pat
 - `--fail-fast`: Stop after first failure
 - `--output json`: Output in JSON format
 - `--report-file <path>`: Write a JSON suite report artifact
-- `--junit <path>`: Write a JUnit XML artifact
+- `--junit <path>`: Write a JUnit XML artifact (alias: `--junit-file <path>`)
+- `--overwrite`: Allow overwriting existing report or JUnit artifact files
 
 **JSON output** includes planned versus executed counts and explicit `skipped` records for scenarios not run due to `--fail-fast`:
 
@@ -383,7 +387,7 @@ Runs multiple scenarios sequentially. Targets can be bundled scenario IDs or pat
 }
 ```
 
-JUnit XML output represents unexecuted scenarios as `<testcase ...><skipped/></testcase>` so CI systems report them as skipped rather than missing.
+JUnit XML output represents unexecuted scenarios as `<testcase ...><skipped/></testcase>` so CI systems report them as skipped rather than missing. See [JUnit XML Output](../esure-docs/CI_INTEGRATION.md#junit-xml-output) for full element mapping, duration semantics, sanitized examples, and CI consumer differences.
 
 **Examples:**
 
@@ -510,6 +514,12 @@ Result: PASSED
   }
 }
 ```
+
+### JUnit XML output (`--junit <path>`)
+
+Both `run` and `run-suite` can emit a JUnit XML artifact via `--junit <path>` (alias `--junit-file <path>`), independent of console `--output` mode. Each scenario maps to one `<testsuite>`, each step and assertion maps to one `<testcase>` with fixed `time="0"`, failed steps and assertions emit `<failure>`, execution-level errors emit a synthetic `<error type="ExecutionError">`, and `--fail-fast` unexecuted scenarios emit `<skipped/>`.
+
+See the [CI Integration Guide — JUnit XML Output](../esure-docs/CI_INTEGRATION.md#junit-xml-output) for the full element mapping table, duration semantics, sanitized XML examples, and CI consumer differences (GitHub Actions, GitLab CI, Jenkins, CircleCI, and Azure Pipelines).
 
 ## Development
 
