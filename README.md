@@ -340,8 +340,10 @@ Restart the local frontend or redeploy it after changing `ESURE_BACKEND_URL`.
 | `PERSISTENCE_MODE` | `disabled` | Use `published` only after configuring PostgreSQL |
 | `DATABASE_URL` | unset | Runtime application connection for published persistence |
 
-Review [`esure-backend/.env.example`](esure-backend/.env.example) for every
-supported setting and its safe default.
+Review [`esure-backend/.env.example`](esure-backend/.env.example) for the
+template file, and the complete
+[environment variable reference](esure-docs/CONFIGURATION.md) for every
+supported setting with its default, allowed range, and secret-handling rules.
 
 ## Development and testing
 
