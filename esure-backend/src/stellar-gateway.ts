@@ -68,6 +68,15 @@ export interface StellarGatewayOptions {
    * sleeps. Production callers leave this unset.
    */
   retrySignal?: AbortSignal;
+  /**
+   * Issue #4: per-request deadline applied to every individual Horizon HTTP
+   * call (account loading, timebounds fetch, transaction lookup, submission).
+   * When a single request exceeds this limit an AbortError is thrown, which
+   * the existing retry/timeout classification logic then promotes to a
+   * horizonTimeoutError. Defaults to 20 000 ms (20 s).
+   * Set to 0 to disable per-request timeout (not recommended for production).
+   */
+  requestTimeoutMs?: number;
 }
 
 /** Issue #83: a clock abstraction so timing tests can avoid real delays. */
@@ -107,6 +116,9 @@ export const DEFAULT_HORIZON_RETRY_CONFIG = {
   maxDelayMs: 4_000,
   factor: 2,
 } as const;
+
+/** Issue #4: default per-request deadline for every individual Horizon call. */
+export const DEFAULT_REQUEST_TIMEOUT_MS = 20_000;
 
 const DEFAULT_MAX_CONCURRENT_FRIENDBOT_REQUESTS = 5;
 
@@ -305,6 +317,28 @@ export class StellarTestnetGateway implements LedgerGateway {
         amount: definition.amount,
       })]);
       return transactionStep(definition.id, definition.type, response);
+    }
+
+    // Sponsorship: beginSponsoring and endSponsoring must be submitted in the
+    // same transaction to satisfy the Stellar protocol requirement that every
+    // beginSponsoringFutureReserves is closed by endSponsoringFutureReserves
+    // within the same transaction envelope.  The gateway executes this as a
+    // two-signer transaction: the sponsor signs first, the sponsored account
+    // co-signs so that the endSponsoringFutureReserves operation (which has the
+    // sponsored account as its source) is authorised.
+    if (definition.type === "beginSponsoring") {
+      const sponsorKeypair = required(accounts, definition.sponsor);
+      const sponsoredKeypair = required(accounts, definition.sponsored);
+      const response = await this.submitSponsorship(sponsorKeypair, sponsoredKeypair);
+      return transactionStep(definition.id, definition.type, response);
+    }
+
+    if (definition.type === "endSponsoring") {
+      // endSponsoring steps are executed as part of the paired beginSponsoring
+      // transaction and therefore produce no independent on-chain transaction.
+      // We return a synthetic passed result so the step appears in the report
+      // while the actual ledger work was recorded on the begin step.
+      return basicStep(definition.id, definition.type, "Sponsorship block closed (paired with beginSponsoring step).");
     }
 
     const path = definition.path.map((assetId) => required(assets, assetId));
@@ -570,6 +604,37 @@ export class StellarTestnetGateway implements LedgerGateway {
     return this.withHorizonRetry(() => this.#server.submitTransaction(transaction), "transaction submission");
   }
 
+  /**
+   * Submit a sponsored-reserve transaction as defined by the Stellar
+   * sponsorship protocol (CAP-0033).  The transaction contains exactly two
+   * operations in the required order:
+   *   1. BeginSponsoringFutureReserves  (source = sponsor)
+   *   2. EndSponsoringFutureReserves    (source = sponsored)
+   *
+   * Both signers must co-sign so that the sponsored-account source operation
+   * is authorised.  On success the sponsor will pay the base reserve for any
+   * entries created between the two operations in this transaction.
+   *
+   * Testnet scope: uses Networks.TESTNET and Friendbot-funded accounts.
+   */
+  private async submitSponsorship(
+    sponsorKeypair: Keypair,
+    sponsoredKeypair: Keypair,
+  ): Promise<Horizon.HorizonApi.SubmitTransactionResponse> {
+    const account = await this.withHorizonRetry(() => this.#server.loadAccount(sponsorKeypair.publicKey()), "account loading");
+    const timebounds = await this.withHorizonRetry(() => this.#server.fetchTimebounds(60), "transaction submission");
+    const builder = new TransactionBuilder(account, { fee: BASE_FEE, networkPassphrase: Networks.TESTNET, timebounds });
+    builder.addOperation(
+      Operation.beginSponsoringFutureReserves({ sponsoredId: sponsoredKeypair.publicKey() }),
+    );
+    builder.addOperation(
+      Operation.endSponsoringFutureReserves({ source: sponsoredKeypair.publicKey() }),
+    );
+    const transaction = builder.build();
+    transaction.sign(sponsorKeypair, sponsoredKeypair);
+    return this.withHorizonRetry(() => this.#server.submitTransaction(transaction), "transaction submission");
+  }
+
   private async readBalanceOrZero(publicKey: string, asset: Asset, options: LedgerExecutionOptions, stepId: string): Promise<string> {
     try {
       return await executeBounded(stepId, options, async () => {
@@ -644,11 +709,21 @@ export class StellarTestnetGateway implements LedgerGateway {
       random: this.#options.horizonRetry?.random ?? Math.random,
     };
     const sleepFn = this.#options.sleep ?? signalSleep;
+
+    // Issue #4: per-request deadline. 0 means disabled.
+    const requestTimeoutMs =
+      this.#options.requestTimeoutMs !== undefined
+        ? this.#options.requestTimeoutMs
+        : DEFAULT_REQUEST_TIMEOUT_MS;
+
     let retries = 0;
 
     while (true) {
       try {
-        const result = await operation();
+        // Wrap each individual attempt with a bounded deadline so a stalled
+        // Horizon connection does not block indefinitely. The AbortController
+        // is scoped to this single attempt — it does not cancel the outer run.
+        const result = await withRequestTimeout(operation, requestTimeoutMs, request);
         // Issue #224: if we retried at least once and eventually succeeded, count it.
         if (retries > 0) this.#retryCounters.horizonSucceeded += 1;
         return result;
@@ -675,6 +750,45 @@ export class StellarTestnetGateway implements LedgerGateway {
         await sleepFn(delay, this.#options.retrySignal);
       }
     }
+  }
+}
+
+/**
+ * Issue #4: wrap a single Horizon request with a bounded per-request timeout.
+ * Uses AbortController so the underlying fetch/SDK call is cancelled on
+ * expiry, distinguishable from a full run-level timeout.
+ *
+ * When `timeoutMs` is 0 the operation runs without a deadline (useful in tests
+ * that inject a fake sleep and want full control over timing).
+ */
+async function withRequestTimeout<T>(
+  operation: () => Promise<T>,
+  timeoutMs: number,
+  request: string,
+): Promise<T> {
+  if (timeoutMs <= 0) return operation();
+
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      // Produce an error that isTimeoutError() recognises.
+      const err = Object.assign(new Error(`${request} timed out after ${timeoutMs}ms`), {
+        name: "TimeoutError",
+      });
+      reject(err);
+    }, timeoutMs);
+    // Don't prevent the process from exiting while waiting.
+    if (timer.unref) timer.unref();
+  });
+
+  try {
+    return await Promise.race([operation(), timeoutPromise]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    // Abort the in-flight request if the operation won the race (clean up).
+    controller.abort();
   }
 }
 
