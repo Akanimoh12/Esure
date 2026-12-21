@@ -17,6 +17,10 @@ import { parseScenario } from "@esure/backend/src/scenario-loader.js";
 import { createScenarioRegistry } from "@esure/backend/src/scenarios.js";
 import { StellarTestnetGateway } from "@esure/backend/src/stellar-gateway.js";
 import { SafeRunError } from "@esure/backend/src/errors.js";
+import { parse as parseYaml } from "yaml";
+import { validateRunReport } from "@esure/backend/src/report-schema.js";
+import type { ValidatedScenario } from "@esure/backend/src/domain.js";
+import type { LedgerExecution, LedgerExecutionOptions } from "@esure/backend/src/domain.js";
 import { validateRunReport } from "@esure/backend/src/report-schema.js";
 import { parse as parseYaml, stringify as yamlStringify } from "yaml";
 import type { ValidatedScenario, LedgerExecution, LedgerExecutionOptions } from "@esure/backend/src/domain.js";
@@ -54,6 +58,7 @@ export function resolveVersion(): string {
 const VERSION = resolveVersion();
 const BUNDLED_SCENARIO_DIR_TIMEOUT_MS = 30_000;
 const MAX_REPORT_FILE_BYTES = 5 * 1024 * 1024;
+export const MAX_REPORT_STDIN_BYTES = MAX_REPORT_FILE_BYTES;
 
 /** Default overall run timeout in milliseconds (#55). */
 export const DEFAULT_CLI_TIMEOUT_MS = 120_000;
@@ -597,6 +602,23 @@ async function validateFileCommand(filePath: string, options: CliOptions): Promi
   }
 }
 
+export async function validateReportStdinCommand(format: "json" | "yaml" | undefined, stdin: NodeJS.ReadableStream = process.stdin): Promise<number> {
+  try {
+    if (!format) throw new Error("Missing required --format option. Usage: esure report validate --stdin --format <json|yaml>");
+    if (process.stdin.isTTY && stdin === process.stdin) throw new Error("stdin is a terminal; pipe a report and specify --format json or yaml");
+    const content = await readStdinInput(MAX_REPORT_STDIN_BYTES, stdin);
+    if (!content.trim()) throw new Error("stdin input is empty");
+    let value: unknown;
+    try {
+      value = format === "json" ? JSON.parse(content) : parseYaml(content);
+    } catch {
+      throw new Error(`invalid ${format.toUpperCase()} report input`);
+    }
+    const report = validateRunReport(value);
+    console.log(JSON.stringify({ valid: true, reportId: report.id, scenarioId: report.scenarioId, status: report.status }));
+    return 0;
+  } catch (error) {
+    console.error(JSON.stringify({ valid: false, error: error instanceof Error ? error.message : "Invalid report" }));
 async function formatCommand(inputPath: string, options: CliOptions): Promise<number> {
   try {
     if (!options.targetFormat) {
@@ -2154,6 +2176,13 @@ export async function main(): Promise<number> {
         return 1;
       }
       return validateDirectoryCommand(args[0], options);
+    case "report":
+      if (args[0] !== "validate" || args.length !== 1 || !options.stdin) {
+        console.error(JSON.stringify({ valid: false, error: "Usage: esure report validate --stdin --format <json|yaml>" }));
+        return 1;
+      }
+      return validateReportStdinCommand(options.format);
+    case "run":
 
     case "init":
       if (args.length === 0) {
