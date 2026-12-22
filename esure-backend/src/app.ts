@@ -189,6 +189,12 @@ export function buildApp(options: BuildAppOptions): AppInstance {
           "# HELP esure_db_pool_waiting Requests waiting for a pool client.",
           "# TYPE esure_db_pool_waiting gauge",
           `esure_db_pool_waiting ${pool.waitingCount}`,
+          "# HELP esure_db_pool_max Configured maximum pool clients.",
+          "# TYPE esure_db_pool_max gauge",
+          `esure_db_pool_max ${pool.maxCount}`,
+          "# HELP esure_db_pool_saturated Pool saturation state (1 saturated, 0 recovered).",
+          "# TYPE esure_db_pool_saturated gauge",
+          `esure_db_pool_saturated ${pool.saturated ? 1 : 0}`,
           "# HELP esure_db_pool_errors_total Pool idle-error events (sanitized count only).",
           "# TYPE esure_db_pool_errors_total counter",
           `esure_db_pool_errors_total ${pool.poolErrorCount}`,
@@ -204,8 +210,22 @@ export function buildApp(options: BuildAppOptions): AppInstance {
   app.get("/ready", async (_request, reply) => {
     if (runs.draining) return reply.code(503).send({ status: "unavailable", network: "testnet", reason: "draining" });
     const ready = await persistence.check();
-    if (!ready) return reply.code(503).send({ status: "unavailable", network: "testnet", database: "unavailable" });
-    return { status: "ready", network: "testnet", database: persistence.state === "disabled" ? "disabled" : "ready" };
+    if (!ready) {
+      const pool = persistence.database?.poolHealth();
+      return reply.code(503).send({
+        status: "unavailable",
+        network: "testnet",
+        database: "unavailable",
+        ...(pool ? { pool: { totalCount: pool.totalCount, idleCount: pool.idleCount, waitingCount: pool.waitingCount, maxCount: pool.maxCount, saturated: pool.saturated } } : {}),
+      });
+    }
+    const pool = persistence.database?.poolHealth();
+    return {
+      status: "ready",
+      network: "testnet",
+      database: persistence.state === "disabled" ? "disabled" : "ready",
+      ...(pool ? { pool: { totalCount: pool.totalCount, idleCount: pool.idleCount, waitingCount: pool.waitingCount, maxCount: pool.maxCount, saturated: pool.saturated } } : {}),
+    };
   });
   app.get("/openapi.json", async () => openApiDocument());
 

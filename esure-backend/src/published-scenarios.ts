@@ -98,14 +98,29 @@ export class PublishedScenarioRepository {
 
   async list(): Promise<ScenarioSummary[]> {
     const result = await this.database.query<VersionRow & { public_slug: string }>(`SELECT
-      s.public_slug, sv.version_number, sv.content_hash, sv.definition, sv.schema_version, sv.created_at
+      s.public_slug, sv.version_number, sv.content_hash, sv.definition, sv.schema_version, sv.created_at,
+      version_dates.published_at, version_dates.updated_at, version_dates.version_count
       FROM scenarios s JOIN LATERAL (
         SELECT version_number, content_hash, definition, schema_version, created_at
         FROM scenario_versions WHERE scenario_id = s.id ORDER BY version_number DESC LIMIT 1
       ) sv ON true
+      JOIN LATERAL (
+        SELECT MIN(created_at) AS published_at, MAX(created_at) AS updated_at, COUNT(*)::integer AS version_count
+        FROM scenario_versions WHERE scenario_id = s.id
+      ) version_dates ON true
       WHERE s.visibility = 'published' AND s.status = 'active'
       ORDER BY s.public_slug`);
-    return result.rows.map((row) => ({ id: row.public_slug, version: row.version_number, name: row.definition.name, description: row.definition.description, contentHash: row.content_hash, categories: deriveCategories(row.definition) }));
+    return result.rows.map((row: VersionRow & { public_slug: string; published_at: Date | string; updated_at: Date | string; version_count: number }) => ({
+      id: row.public_slug,
+      version: row.version_number,
+      name: row.definition.name,
+      description: row.definition.description,
+      contentHash: row.content_hash,
+      publishedAt: new Date(row.published_at).toISOString(),
+      updatedAt: new Date(row.updated_at).toISOString(),
+      versionCount: row.version_count,
+      categories: deriveCategories(row.definition),
+    }));
   }
 
   async latest(slug: string): Promise<ValidatedScenario | undefined> {

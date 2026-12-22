@@ -28,6 +28,10 @@ export interface PoolHealthMetrics {
   idleCount: number;
   /** Requests waiting for a client. */
   waitingCount: number;
+  /** Configured maximum pool clients. */
+  maxCount: number;
+  /** True when requests are waiting or every pool slot is occupied with no idle client. */
+  saturated: boolean;
   /** Count of idle-error events since the pool was created; never includes error detail. */
   poolErrorCount: number;
 }
@@ -60,10 +64,14 @@ export class Database {
    * No connection string, query text, or client identity is included.
    */
   poolHealth(): PoolHealthMetrics {
+    const maxCount = this.pool.options.max ?? 10;
+    const saturated = isPoolSaturated(this.pool.totalCount, this.pool.idleCount, this.pool.waitingCount, maxCount);
     return {
       totalCount: this.pool.totalCount,
       idleCount: this.pool.idleCount,
       waitingCount: this.pool.waitingCount,
+      maxCount,
+      saturated,
       poolErrorCount: this.#poolErrorCount,
     };
   }
@@ -89,6 +97,10 @@ export class Database {
 
   async readiness(): Promise<void> { await this.query("SELECT 1"); }
   async close(): Promise<void> { await this.pool.end(); }
+}
+
+export function isPoolSaturated(totalCount: number, idleCount: number, waitingCount: number, maxCount: number): boolean {
+  return waitingCount > 0 || (totalCount >= maxCount && idleCount === 0);
 }
 
 export async function runMigrations(database: Database, directory = packageMigrationsDir, role?: "esure_migrations"): Promise<void> {

@@ -19,6 +19,11 @@ import { parseScenario } from "@esure/backend/src/scenario-loader.js";
 import { createScenarioRegistry } from "@esure/backend/src/scenarios.js";
 import { StellarTestnetGateway } from "@esure/backend/src/stellar-gateway.js";
 import { SafeRunError } from "@esure/backend/src/errors.js";
+import { parse as parseYaml } from "yaml";
+import type { ValidatedScenario } from "@esure/backend/src/domain.js";
+import type { LedgerExecution, LedgerExecutionOptions } from "@esure/backend/src/domain.js";
+export { escapeXml, filterXml10, renderJunitCase, sanitizeJunitDiagnostic, MAX_JUNIT_DIAGNOSTIC_BYTES } from "./junit.js";
+import { validateRunReport } from "@esure/backend/src/report-schema.js";
 import { parse as parseYaml, stringify as yamlStringify } from "yaml";
 import type { ValidatedScenario, LedgerExecution, LedgerExecutionOptions } from "@esure/backend/src/domain.js";
 export { escapeXml, renderJunitCase, sanitizeJunitDiagnostic, MAX_JUNIT_DIAGNOSTIC_BYTES } from "./junit.js";
@@ -1087,7 +1092,7 @@ async function writeArtifactFile(
 // ─────────────────────────────────────────────────────────────────────────────
 
 export function escapeXml(text: string): string {
-  return text
+  return filterXml10(text)
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
@@ -1095,8 +1100,13 @@ export function escapeXml(text: string): string {
     .replace(/'/g, "&apos;");
 }
 
+export function filterXml10(value: string): string {
+  return String(value).replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "");
+}
+
 interface JunitRun {
   scenarioId: string;
+  contentHash?: string;
   execution?: {
     scenarioId: string;
     scenarioVersion: number;
@@ -1127,6 +1137,7 @@ export function generateJunitXml(runs: JunitRun[]): string {
       totalSkipped += 1;
       suites.push(
         `  <testsuite name="${name}" tests="1" failures="0" errors="0" skipped="1">\n` +
+        (run.contentHash ? `    <properties>\n      <property name="contentHash" value="${escapeXml(run.contentHash)}"/>\n    </properties>\n` : "") +
         `    <testcase classname="${name}" name="execution" time="0"><skipped/></testcase>\n` +
         `  </testsuite>`,
       );
@@ -1139,6 +1150,7 @@ export function generateJunitXml(runs: JunitRun[]): string {
       const msg = escapeXml(run.error?.message ?? "Unknown error");
       suites.push(
         `  <testsuite name="${name}" tests="1" failures="0" errors="1">\n` +
+        (run.contentHash ? `    <properties>\n      <property name="contentHash" value="${escapeXml(run.contentHash)}"/>\n    </properties>\n` : "") +
         `    <testcase classname="${name}" name="execution" time="0">\n` +
         `      <error message="${msg}" type="ExecutionError">${msg}</error>\n` +
         `    </testcase>\n` +
@@ -1187,6 +1199,7 @@ export function generateJunitXml(runs: JunitRun[]): string {
 
     suites.push(
       `  <testsuite name="${name}" tests="${cases}" failures="${suiteFail}" errors="0">\n` +
+      (run.contentHash ? `    <properties>\n      <property name="contentHash" value="${escapeXml(run.contentHash)}"/>\n    </properties>\n` : "") +
       caseLines.join("\n") + "\n" +
       `  </testsuite>`,
     );
@@ -1464,7 +1477,7 @@ async function runCommand(target: string, options: CliOptions, isExplicitFile = 
         steps: report.steps as NonNullable<JunitRun["execution"]>["steps"],
         assertions: report.assertions as NonNullable<JunitRun["execution"]>["assertions"],
       };
-      const xml = generateJunitXml([{ scenarioId: report.scenarioId, execution: exec }]);
+      const xml = generateJunitXml([{ scenarioId: report.scenarioId, contentHash: report.scenarioContentHash, execution: exec }]);
       await writeArtifactFile(options.junit, xml, options.overwrite ?? false, "JUnit");
     } catch (err: unknown) {
       console.error(err instanceof Error ? err.message : String(err));
@@ -1659,6 +1672,7 @@ async function runSuiteCommand(
           result = { scenarioId: scenario.id, status: report.status, summary: report.summary };
           junitRuns.push({
             scenarioId: scenario.id,
+            contentHash: scenario.contentHash,
             execution: {
               scenarioId: scenario.id,
               scenarioVersion: scenario.version,
@@ -1670,7 +1684,7 @@ async function runSuiteCommand(
           if (signal.aborted) throw error;
           const errMsg = error instanceof Error ? error.message : String(error);
           result = { scenarioId: scenario.id, status: "error", error: { message: errMsg } };
-          junitRuns.push({ scenarioId: scenario.id, error: { message: errMsg } });
+          junitRuns.push({ scenarioId: scenario.id, contentHash: scenario.contentHash, error: { message: errMsg } });
         }
 
         results.push(result);
@@ -1707,7 +1721,7 @@ async function runSuiteCommand(
   if (failFast && !suitePassed && executedCount < scenarios.length) {
     for (const scenario of scenarios.slice(executedCount)) {
       results.push({ scenarioId: scenario.id, status: "skipped" });
-      junitRuns.push({ scenarioId: scenario.id, skipped: true });
+      junitRuns.push({ scenarioId: scenario.id, contentHash: scenario.contentHash, skipped: true });
     }
   }
 

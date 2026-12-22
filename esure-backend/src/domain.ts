@@ -24,6 +24,12 @@ export interface ScenarioSummary {
   name: string;
   description: string;
   contentHash: string;
+  /** First published timestamp; omitted by bundled (non-persistent) catalogue responses. */
+  publishedAt?: string;
+  /** Latest published timestamp; omitted by bundled (non-persistent) catalogue responses. */
+  updatedAt?: string;
+  /** Total immutable published versions; omitted by bundled (non-persistent) catalogue responses. */
+  versionCount?: number;
   /** Bounded categories derived from the scenario's validated operations and assertions (issue #230). */
   categories: ScenarioCategory[];
 }

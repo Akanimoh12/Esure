@@ -4,12 +4,17 @@ const STELLAR_SECRET = /\bS[A-Z2-7]{55}\b/g;
 const LABELED_SECRET = /\b(seed|secret(?: key)?|passphrase|password|token|api[_ -]?key|authorization)\b\s*([:=])\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi;
 
 export function escapeXml(value: string): string {
-  return value
+  return filterXml10(value)
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&apos;");
+}
+
+/** Remove characters forbidden by XML 1.0 while preserving valid Unicode, including astral characters. */
+export function filterXml10(value: string): string {
+  return String(value).replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "");
 }
 
 /** Return bounded, redacted diagnostic text. Callers must opt in before using this in JUnit. */
