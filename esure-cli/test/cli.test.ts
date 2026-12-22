@@ -1290,6 +1290,18 @@ describe("#68 ASCII status markers", () => {
     expect(out).toContain("doctor");
   });
 
+  it("doctor emits a stable secret-free JSON report", async () => {
+    expect(await invokeCli("doctor", "--output", "json")).toBeGreaterThanOrEqual(0);
+    const report = JSON.parse(stdout.join("\n"));
+    expect(report).toEqual(expect.objectContaining({
+      status: expect.stringMatching(/^(pass|warning|fail)$/),
+      ok: expect.any(Boolean),
+      exitCode: expect.any(Number),
+      checks: expect.any(Array),
+    }));
+    expect(stdout.join("\n")).not.toMatch(/DATABASE_|SECRET|PASSWORD|TOKEN/);
+  });
+
   it("completions rejects an unsupported shell", async () => {
     expect(await invokeCli("completions", "tcsh")).toBe(1);
     const err = stderr.join("\n");
