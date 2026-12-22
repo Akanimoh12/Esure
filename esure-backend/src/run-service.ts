@@ -168,34 +168,42 @@ export class RunService {
     return Promise.resolve(this.store.get(id));
   }
 
-  async execute(id: string, scenario: ValidatedScenario, startedAt = this.hrNow(), requestId?: string): Promise<void> {
+  async execute(id: string, scenario: ValidatedScenario, startedAt = this.monotonicNow(), requestId?: string): Promise<void> {
     const controller = new AbortController();
     this.#activeControllers.add(controller);
     let progressUpdates = Promise.resolve();
     let outcome: "passed" | "failed" = "failed";
     let errorCode: string | undefined;
+    let revision = 0;
+    const update = async (patch: Partial<RunReport>, expectedVersion = revision): Promise<void> => {
+      await this.store.update(id, patch, expectedVersion);
+      revision = expectedVersion + 1;
+    };
     try {
-      await this.store.update(id, { status: "validating" });
+      const initial = await this.store.getVersioned(id);
+      if (!initial) throw new Error(`Run ${id} does not exist`);
+      revision = initial.revision;
+      await update({ status: "validating" });
       // If drain() was called between start() and this point, abort immediately.
       if (this.#draining) controller.abort();
-      await this.store.update(id, { status: "running" });
+      await update({ status: "running" });
       const execution = this.ledger.execute(scenario, {
         signal: controller.signal,
         stepTimeoutMs: this.options.stepTimeoutMs,
         onStep: (step) => {
           progressUpdates = progressUpdates.then(async () => {
-            const current = await this.store.get(id);
-            if (!current || current.status === "passed" || current.status === "failed") return;
-            const steps = [...current.steps, step];
-            await this.store.update(id, { steps, summary: summarize(steps, current.assertions) });
+            const current = await this.store.getVersioned(id);
+            if (!current || current.report.status === "passed" || current.report.status === "failed") return;
+            const steps = [...current.report.steps, step];
+            await update({ steps, summary: summarize(steps, current.report.assertions) }, current.revision);
           });
         },
         onAssertion: (assertion) => {
           progressUpdates = progressUpdates.then(async () => {
-            const current = await this.store.get(id);
-            if (!current || current.status === "passed" || current.status === "failed") return;
-            const assertions = [...current.assertions, assertion];
-            await this.store.update(id, { assertions, summary: summarize(current.steps, assertions) });
+            const current = await this.store.getVersioned(id);
+            if (!current || current.report.status === "passed" || current.report.status === "failed") return;
+            const assertions = [...current.report.assertions, assertion];
+            await update({ assertions, summary: summarize(current.report.steps, assertions) }, current.revision);
           });
         },
       });
@@ -224,7 +232,7 @@ export class RunService {
             retryable: false,
           },
         }),
-      });
+      }, revision);
       outcome = passed ? "passed" : "failed";
     } catch (error) {
       await progressUpdates.catch(() => {});
@@ -245,7 +253,7 @@ export class RunService {
         assertions,
         summary: summarize(steps, assertions),
         error: normalizedError,
-      });
+      }, revision);
     } finally {
       controller.abort();
       this.#activeControllers.delete(controller);
@@ -273,9 +281,9 @@ export class RunService {
    * lifecycle. Capacity release and terminal metrics live in the caller's
    * finally block, so a throwing update must never reject execute().
    */
-  async #safeUpdate(id: string, patch: Parameters<RunStore["update"]>[1]): Promise<void> {
+  async #safeUpdate(id: string, patch: Parameters<RunStore["update"]>[1], expectedVersion: number): Promise<void> {
     try {
-      await this.store.update(id, patch);
+      await this.store.update(id, patch, expectedVersion);
     } catch {
       // Swallow: the run is already terminal from the service's perspective.
     }
