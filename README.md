@@ -33,7 +33,7 @@ take longer than subsequent requests.
 
 ## Capabilities
 
-- **32 Bundled Scenarios**: XLM payments, issued assets, trustlines, path payments, issuer controls, expected failures, multi-op transactions (Testnet only)
+- **35 Bundled Scenarios**: XLM payments, issued assets, trustlines, path payments, issuer controls, expected failures, multi-op transactions, offer management (Testnet only)
 - **Developer-Friendly Errors**: Plain-English explanations for 30+ Stellar error codes with causes and fix suggestions
 - **Command-Line Interface**: Run scenarios from terminal or CI pipelines (run from source; not yet published to npm)
 - **CI/CD Integration**: First-class GitHub Actions, GitLab CI, and CircleCI support
@@ -68,7 +68,7 @@ Unlike Stellar Lab, which requires manual step-through and copy/paste workflow, 
 
 ## Bundled scenarios
 
-Esure includes 32 bundled scenarios for Testnet integration testing. Each
+Esure includes 35 bundled scenarios for Testnet integration testing. Each
 scenario ID links to its definition file under the
 `esure-backend/scenarios` directory:
 
@@ -102,9 +102,12 @@ scenario ID links to its definition file under the
 | `path-payment-no-liquidity` | Path payment with no offers or funded issuer | Controlled `op_no_issuer` failure; recipient unchanged |
 | `path-payment-sendmax-exceeded` | Strict-receive with sendMax below required source amount | Controlled `op_too_few_offers` failure; balances unchanged |
 | `path-payment-strict-send-below-dest-min` | Strict-send whose route output is below destMin | Controlled `op_under_dest_min` failure; balances unchanged |
+| `path-payment-strict-send-stroop-boundary` | Strict-send where destMin equals, then exceeds, the one-stroop delivery | Exact-min send passes; higher destMin fails `op_under_dest_min` |
 | `path-payment-trustline-limit-exceeded` | Path payment exceeding destination trustline capacity | Controlled `op_line_full` failure; destination unchanged |
 | `path-payment-missing-trustline` | Path payment to a destination lacking the asset trustline | Controlled `op_no_trust` failure |
+| `path-payment-multi-hop` | Strict-send XLM through EUR and GBP to deliver USDC over chained offers | Pass; recipient USDC delta is exactly 3 |
 | `offer-self-crossing` | Cross another account's offer; then attempt to cross own offer | Own-offer cross fails `op_too_few_offers`; external cross succeeds |
+| `offer-replacement` | Place a resting offer, then update it via the same account and offer ID | Pass; exactly one resting offer reports the replacement amount and price |
 | `authorized-trustline-clawback` | Issuer authorization, clawback, and trustline revocation | Controlled `op_not_authorized` / `op_src_not_authorized`; holder ends at 6 CLAW |
 
 Each run generates fresh Testnet accounts, so repeated executions remain

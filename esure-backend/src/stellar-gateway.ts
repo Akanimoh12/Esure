@@ -193,6 +193,13 @@ export class StellarTestnetGateway implements LedgerGateway {
   async execute(scenario: ValidatedScenario, options: LedgerExecutionOptions = {}): Promise<LedgerExecution> {
     const accounts = new Map(scenario.accounts.map((account) => [account.id, Keypair.random()]));
     const assets = new Map(scenario.assets.map((asset) => [asset.id, this.resolveAsset(asset, accounts)]));
+    /**
+     * Resting offer IDs captured per manageSellOffer step, keyed by step id.
+     * Creation steps record the Horizon-assigned offer ID; replacement steps
+     * inherit the referenced step's ID so a later update targets the same
+     * resting offer instead of placing a duplicate one.
+     */
+    const offerIds = new Map<string, string>();
     const steps: StepResult[] = [];
     const assertions: AssertionResult[] = [];
     const outcomes = new Map<string, StepOutcome>();
@@ -220,7 +227,7 @@ export class StellarTestnetGateway implements LedgerGateway {
       const startedAt = clock.isoNow();
       const startMark = clock.monotonicNow();
       try {
-        const result = await executeBounded(definition.id, options, async () => this.executeOperation(definition, accounts, assets));
+        const result = await executeBounded(definition.id, options, async () => this.executeOperation(definition, accounts, assets, offerIds));
         const timed = withTiming(result, startedAt, startMark, clock);
         const outcome = { result: timed, succeeded: true } satisfies StepOutcome;
         outcomes.set(definition.id, outcome);
@@ -242,7 +249,7 @@ export class StellarTestnetGateway implements LedgerGateway {
 
     for (const definition of scenario.assertions) {
       try {
-        const result = withSubjectRefs(await this.evaluateAssertion(definition, accounts, assets, outcomes, initialBalances, steps, options), definition);
+        const result = withSubjectRefs(await this.evaluateAssertion(definition, accounts, assets, outcomes, initialBalances, steps, offerIds, scenario.steps, options), definition);
         recordAssertion(assertions, result, options);
       } catch (error) {
         throw normalizeStellarError(error, `assert-${definition.type}`);
@@ -257,7 +264,7 @@ export class StellarTestnetGateway implements LedgerGateway {
       : new Asset(definition.code, required(accounts, definition.issuer).publicKey());
   }
 
-  private async executeOperation(definition: ScenarioStep, accounts: Map<string, Keypair>, assets: Map<string, Asset>): Promise<StepResult> {
+  private async executeOperation(definition: ScenarioStep, accounts: Map<string, Keypair>, assets: Map<string, Asset>, offerIds: Map<string, string>): Promise<StepResult> {
     if (definition.type === "changeTrust") {
       const response = await this.submit(required(accounts, definition.account), [Operation.changeTrust({ asset: required(assets, definition.asset), ...(definition.limit && { limit: definition.limit }) })]);
       return transactionStep(definition.id, definition.type, response);
@@ -271,12 +278,29 @@ export class StellarTestnetGateway implements LedgerGateway {
       return transactionStep(definition.id, definition.type, response);
     }
     if (definition.type === "manageSellOffer") {
-      const response = await this.submit(required(accounts, definition.account), [Operation.manageSellOffer({
-        selling: required(assets, definition.sellingAsset),
-        buying: required(assets, definition.buyingAsset),
+      const account = required(accounts, definition.account);
+      const selling = required(assets, definition.sellingAsset);
+      const buying = required(assets, definition.buyingAsset);
+      const replacedOfferId = definition.replaceOfferStep !== undefined ? offerIds.get(definition.replaceOfferStep) : undefined;
+      if (definition.replaceOfferStep !== undefined && replacedOfferId === undefined) {
+        throw new SafeRunError({
+          code: "OFFER_REFERENCE_UNAVAILABLE",
+          message: `Step ${definition.id} replaces an offer whose resting offer ID was not captured earlier in this run.`,
+          category: "internal",
+          retryable: false,
+          failedStepId: definition.id,
+        });
+      }
+      const response = await this.submit(account, [Operation.manageSellOffer({
+        selling,
+        buying,
         amount: definition.amount,
         price: definition.price,
+        ...(replacedOfferId !== undefined && { offerId: replacedOfferId }),
       })]);
+      // Creation learns the Horizon-assigned offer ID; replacement keeps the referenced step's ID.
+      const offerId = replacedOfferId ?? await this.captureCreatedOfferId(definition.id, account.publicKey(), selling, buying, definition.amount, definition.price);
+      offerIds.set(definition.id, offerId);
       return transactionStep(definition.id, definition.type, response);
     }
     if (definition.type === "setIssuerFlags") {
@@ -336,6 +360,8 @@ export class StellarTestnetGateway implements LedgerGateway {
     outcomes: Map<string, StepOutcome>,
     initialBalances: Map<string, string>,
     steps: StepResult[],
+    offerIds: Map<string, string>,
+    stepDefinitions: ScenarioStep[],
     options: LedgerExecutionOptions,
   ): Promise<AssertionResult> {
     switch (definition.type) {
@@ -404,6 +430,37 @@ export class StellarTestnetGateway implements LedgerGateway {
           return { type: definition.type, status: "failed", expected: definition.authorized, actual: null, message: `Trustline ${definition.account}/${definition.asset} does not exist; expected authorization ${definition.authorized}.` };
         }
         return comparison(definition.type, definition.authorized, actual, `Trustline ${definition.account}/${definition.asset} authorization matched ${definition.authorized}.`);
+      }
+      case "offerMatches": {
+        const target = stepDefinitions.find((step): step is Extract<ScenarioStep, { type: "manageSellOffer" }> => step.type === "manageSellOffer" && step.id === definition.step);
+        const expected = { amount: canonicalDecimal(definition.amount), price: canonicalDecimal(definition.price) };
+        if (!target) {
+          return { type: definition.type, status: "failed", expected, actual: null, message: `Assertion target step ${definition.step} is not a manageSellOffer step.` };
+        }
+        const offers = await executeBounded(`assert-${definition.type}`, options, async () =>
+          this.loadOfferRecords(required(accounts, target.account).publicKey(), required(assets, target.sellingAsset), required(assets, target.buyingAsset)));
+        const offerId = offerIds.get(definition.step);
+        const record = offerId !== undefined ? offers.find((candidate) => offerField(candidate, "id") === offerId) : undefined;
+        const actual = record
+          ? { amount: canonicalDecimal(offerField(record, "amount") ?? ""), price: canonicalDecimal(offerPriceDecimal(record) ?? "") }
+          : null;
+        const passed = actual !== null && JSON.stringify(actual) === JSON.stringify(expected);
+        return {
+          type: definition.type,
+          status: passed ? "passed" : "failed",
+          expected,
+          actual,
+          message: passed
+            ? `Resting offer for step ${definition.step} reports amount ${expected.amount} and price ${expected.price}.`
+            : `No resting offer for step ${definition.step} reports amount ${expected.amount} and price ${expected.price}.`,
+        };
+      }
+      case "offerCountEquals": {
+        const selling = definition.sellingAsset !== undefined ? required(assets, definition.sellingAsset) : undefined;
+        const buying = definition.buyingAsset !== undefined ? required(assets, definition.buyingAsset) : undefined;
+        const offers = await executeBounded(`assert-${definition.type}`, options, async () =>
+          this.loadOfferRecords(required(accounts, definition.account).publicKey(), selling, buying));
+        return comparison(definition.type, definition.count, offers.length, `Account ${definition.account} holds exactly ${definition.count} resting offer(s).`);
       }
       case "feeAwareNativeBalanceDelta": {
         const before = required(initialBalances, balanceKey(definition.account, definition.asset));
@@ -632,9 +689,49 @@ export class StellarTestnetGateway implements LedgerGateway {
     }
   }
 
+  /**
+   * Reads one bounded page of a Testnet account's resting offers from Horizon,
+   * optionally restricted to a single selling/buying asset pair. Retries and
+   * sanitization follow the shared Horizon retry path.
+   */
+  private async loadOfferRecords(publicKey: string, selling?: Asset, buying?: Asset): Promise<Record<string, unknown>[]> {
+    return this.withHorizonRetry(async () => {
+      let builder = this.#server.offers().forAccount(publicKey);
+      if (selling) builder = builder.selling(selling);
+      if (buying) builder = builder.buying(buying);
+      const page = await builder.limit(200).call() as unknown as { records?: unknown[] };
+      return (page.records ?? []).filter(isRecord);
+    }, "offer lookup");
+  }
+
+  /**
+   * Learns the Horizon-assigned offer ID for a freshly created resting offer.
+   * Horizon indexes offers asynchronously, so the lookup is retried for a
+   * bounded number of attempts with short delays before failing sanitized.
+   */
+  private async captureCreatedOfferId(stepId: string, publicKey: string, selling: Asset, buying: Asset, amount: string, price: string): Promise<string> {
+    const sleepFn = this.#options.sleep ?? signalSleep;
+    for (let attempt = 1; attempt <= OFFER_INDEX_WAIT.attempts; attempt += 1) {
+      const offers = await this.loadOfferRecords(publicKey, selling, buying);
+      const match = offers.find((record) =>
+        canonicalDecimal(offerField(record, "amount") ?? "") === canonicalDecimal(amount)
+        && canonicalDecimal(offerPriceDecimal(record) ?? "") === canonicalDecimal(price));
+      const id = match !== undefined ? offerField(match, "id") : undefined;
+      if (id !== undefined) return id;
+      if (attempt < OFFER_INDEX_WAIT.attempts) await sleepFn(OFFER_INDEX_WAIT.delayMs);
+    }
+    throw new SafeRunError({
+      code: "OFFER_NOT_OBSERVED",
+      message: `Step ${stepId} placed an offer that Horizon has not reported yet. This may be a temporary Testnet indexing delay. Try again.`,
+      category: "network",
+      retryable: true,
+      failedStepId: stepId,
+    });
+  }
+
   private async withHorizonRetry<T>(
     operation: () => Promise<T>,
-    request: "transaction submission" | "account loading" | "transaction lookup",
+    request: "transaction submission" | "account loading" | "transaction lookup" | "offer lookup",
   ): Promise<T> {
     const config = {
       maxRetries: Math.max(0, this.#options.horizonRetry?.maxRetries ?? DEFAULT_HORIZON_RETRY_CONFIG.maxRetries),
@@ -768,6 +865,27 @@ function extractStellarResultCodes(error: unknown): { transactionCode: string; o
 function required<K, V>(map: Map<K, V>, key: K): V { const value = map.get(key); if (value === undefined) throw new Error(`Validated reference was unavailable: ${String(key)}`); return value; }
 function balanceKey(account: string, asset: string): string { return `${account}\u0000${asset}`; }
 function failureCode(transaction?: string, operations?: string[]): string { return `${transaction ?? "no_transaction_code"}/${operations?.join(",") || "no_operation_code"}`; }
+
+/** Bounded Horizon indexing wait applied when learning a newly created offer's ID. */
+const OFFER_INDEX_WAIT = { attempts: 6, delayMs: 500 } as const;
+
+/** Reads a scalar offer field as a decimal string when Horizon reports one. */
+function offerField(record: Record<string, unknown>, field: "id" | "amount" | "price"): string | undefined {
+  const value = record[field];
+  if (typeof value === "string") return value;
+  return typeof value === "number" ? String(value) : undefined;
+}
+
+/** Offer price as a decimal string, falling back to the reported rational price. */
+function offerPriceDecimal(record: Record<string, unknown>): string | undefined {
+  const price = offerField(record, "price");
+  if (price !== undefined) return price;
+  const ratio = isRecord(record.price_r) ? record.price_r : undefined;
+  const numerator = typeof ratio?.n === "number" ? ratio.n : undefined;
+  const denominator = typeof ratio?.d === "number" ? ratio.d : undefined;
+  if (numerator === undefined || denominator === undefined || denominator <= 0) return undefined;
+  return stroopsToDecimal((BigInt(numerator) * 10_000_000n) / BigInt(denominator));
+}
 function isRecord(value: unknown): value is Record<string, unknown> { return typeof value === "object" && value !== null; }
 function safeCode(value: unknown): string | undefined { return typeof value === "string" && /^[a-z0-9_]{1,64}$/.test(value) ? value : undefined; }
 function isNotFound(error: unknown): boolean { return isRecord(error) && isRecord(error.response) && error.response.status === 404; }
