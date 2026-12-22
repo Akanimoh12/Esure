@@ -17,13 +17,10 @@ import { parseScenario } from "@esure/backend/src/scenario-loader.js";
 import { createScenarioRegistry } from "@esure/backend/src/scenarios.js";
 import { StellarTestnetGateway } from "@esure/backend/src/stellar-gateway.js";
 import { SafeRunError } from "@esure/backend/src/errors.js";
-import { parse as parseYaml } from "yaml";
-import type { ValidatedScenario } from "@esure/backend/src/domain.js";
-import type { LedgerExecution, LedgerExecutionOptions } from "@esure/backend/src/domain.js";
-export { escapeXml, renderJunitCase, sanitizeJunitDiagnostic, MAX_JUNIT_DIAGNOSTIC_BYTES } from "./junit.js";
-import { validateRunReport } from "@esure/backend/src/report-schema.js";
 import { parse as parseYaml, stringify as yamlStringify } from "yaml";
 import type { ValidatedScenario, LedgerExecution, LedgerExecutionOptions } from "@esure/backend/src/domain.js";
+export { escapeXml, renderJunitCase, sanitizeJunitDiagnostic, MAX_JUNIT_DIAGNOSTIC_BYTES } from "./junit.js";
+import { validateRunReport } from "@esure/backend/src/report-schema.js";
 import { loadSuiteFile, SuiteValidationError } from "./suite-schema.js";
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1875,42 +1872,66 @@ async function runSuiteFileCommand(
 // ─────────────────────────────────────────────────────────────────────────────
 
 async function doctorCommand(options: CliOptions): Promise<number> {
-  const checks: Array<{ label: string; ok: boolean; detail?: string }> = [];
+  const checks: Array<{ id: string; label: string; status: "pass" | "warning" | "fail"; detail?: string }> = [];
 
   const nodeVer = process.versions.node;
   const major = parseInt(nodeVer.split(".")[0], 10);
-  checks.push({ label: "Node.js >= 20", ok: major >= 20, detail: `v${nodeVer}` });
+  checks.push({
+    id: "node",
+    label: "Node.js >= 20",
+    status: major >= 20 ? "pass" : "fail",
+    detail: `v${nodeVer}`,
+  });
 
   let distOk = false;
   try {
     const url = import.meta.url;
     if (url) {
       const thisFile = fileURLToPath(url);
-      distOk = existsSync(thisFile);
+      distOk = !thisFile.includes("/src/") && existsSync(thisFile);
     }
   } catch { distOk = false; }
-  checks.push({ label: "Compiled CLI artifact (dist/cli.js)", ok: distOk });
+  checks.push({
+    id: "compiled-cli",
+    label: "Compiled CLI artifact (dist/cli.js)",
+    status: distOk ? "pass" : "warning",
+  });
 
   const backendOk = typeof createScenarioRegistry === "function";
-  checks.push({ label: "@esure/backend package", ok: backendOk });
+  checks.push({
+    id: "backend-package",
+    label: "@esure/backend package",
+    status: backendOk ? "pass" : "fail",
+  });
 
-  const allOk = checks.every((c) => c.ok);
-
+  const status = checks.some((c) => c.status === "fail")
+    ? "fail"
+    : checks.some((c) => c.status === "warning")
+      ? "warning"
+      : "pass";
+  const exitCode = status === "pass" ? 0 : status === "warning" ? 1 : 2;
   if (options.output === "json") {
     console.log(JSON.stringify({
-      ok: allOk,
-      checks: checks.map((c) => ({ label: c.label, ok: c.ok, ...(c.detail ? { detail: c.detail } : {}) })),
+      status,
+      ok: status === "pass",
+      exitCode,
+      checks: checks.map(({ id, label, status: checkStatus, detail }) => ({
+        id,
+        label,
+        status: checkStatus,
+        ...(detail ? { detail } : {}),
+      })),
     }, null, 2));
   } else {
     console.log("\nDoctor report:\n");
     for (const c of checks) {
-      const icon = c.ok ? "✓" : "✗";
+      const icon = c.status === "pass" ? "✓" : c.status === "warning" ? "!" : "✗";
       console.log(`  ${icon} ${c.label}${c.detail ? ` (${c.detail})` : ""}`);
     }
-    console.log(`\nResult: ${allOk ? "OK" : "Issues found"}`);
+    console.log(`\nResult: ${status.toUpperCase()} (exit ${exitCode})`);
   }
 
-  return allOk ? 0 : 1;
+  return exitCode;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1926,10 +1947,25 @@ const COMPLETION_OPTIONS = [
   "--report-file", "--junit", "--overwrite", "--fail-fast",
 ];
 
+const COMPLETION_SCENARIO_IDS = [
+  "xlm-payment",
+  "issued-asset-payment",
+  "path-payment",
+  "minimum-xlm-payment",
+  "issued-asset-holder-transfer",
+];
+const MAX_COMPLETION_SCENARIO_IDS = 100;
+
 export type SupportedShell = "bash" | "zsh" | "fish" | "powershell";
 export const SUPPORTED_SHELLS: SupportedShell[] = ["bash", "zsh", "fish", "powershell"];
 
-export function generateCompletions(shell: SupportedShell): string {
+export function generateCompletions(
+  shell: SupportedShell,
+  scenarioIds: readonly string[] = COMPLETION_SCENARIO_IDS,
+): string {
+  const boundedScenarioIds = [...new Set(scenarioIds)]
+    .filter((id) => /^[a-z0-9-]+$/.test(id))
+    .slice(0, MAX_COMPLETION_SCENARIO_IDS);
   const quotedCommands = COMPLETION_COMMANDS.map((c) => `"${c}"`).join(" ");
   const quotedOptions = COMPLETION_OPTIONS.map((o) => `"${o}"`).join(" ");
   const cmdList = COMPLETION_COMMANDS.join(" ");
@@ -1983,6 +2019,7 @@ ${fileLines}
   if (shell === "powershell") {
     const psCommands = COMPLETION_COMMANDS.map((c) => `'${c}'`).join(", ");
     const psOptions = COMPLETION_OPTIONS.map((o) => `'${o}'`).join(", ");
+    const psScenarioIds = boundedScenarioIds.map((id) => `'${id.replace(/'/g, "''")}'`).join(", ");
     return `# Esure CLI shell completion for PowerShell.
 # Add this to your $PROFILE, or run once per session:
 #   esure completions powershell | Invoke-Expression
@@ -1996,6 +2033,7 @@ Register-ArgumentCompleter -Native -CommandName @('esure') -ScriptBlock {
 
     $commands = @(${psCommands})
     $options  = @(${psOptions})
+    $scenarioIds = @(${psScenarioIds})
 
     $tokens = $commandAst.CommandElements
     $subCmd = if ($tokens.Count -gt 1) { $tokens[1].Value } else { $null }
@@ -2018,6 +2056,14 @@ Register-ArgumentCompleter -Native -CommandName @('esure') -ScriptBlock {
                 $display = if ($completion -match ' ') { "'$completion'" } else { $completion }
                 [System.Management.Automation.CompletionResult]::new($display, $_.Name, 'ParameterValue', $_.Name)
             }
+        return
+    }
+
+    # Bounded bundled scenario completion
+    if ($subCmd -in @('run', 'run-suite', 'show', 'plan') -and -not $wordToComplete.StartsWith('-')) {
+        $scenarioIds | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object {
+            [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
+        }
         return
     }
 
@@ -2068,7 +2114,13 @@ async function completionsCommand(shell: string): Promise<number> {
     console.error(`Usage: esure completions <${SUPPORTED_SHELLS.join("|")}>`);
     return 1;
   }
-  console.log(generateCompletions(normalized as SupportedShell));
+  let scenarioIds = COMPLETION_SCENARIO_IDS;
+  try {
+    scenarioIds = createScenarioRegistry().list().map((scenario) => scenario.id).slice(0, MAX_COMPLETION_SCENARIO_IDS);
+  } catch {
+    // Keep the static bounded fallback if bundled scenario discovery fails.
+  }
+  console.log(generateCompletions(normalized as SupportedShell, scenarioIds));
   return 0;
 }
 

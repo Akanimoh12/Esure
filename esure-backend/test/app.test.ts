@@ -603,6 +603,10 @@ describe("Esure API", () => {
       ["/api/v1/scenarios/xlm-payment/versions?limit=0"],
       ["/api/v1/scenarios/xlm-payment/versions?limit=101"],
       ["/api/v1/scenarios/xlm-payment/versions?cursor=1.5"],
+      ["/api/v1/scenarios/xlm-payment/versions?cursor=0"],
+      ["/api/v1/scenarios/xlm-payment/versions?cursor=01"],
+      ["/api/v1/scenarios/xlm-payment/versions?cursor=2147483648"],
+      ["/api/v1/scenarios/xlm-payment/versions?cursor=9007199254740992"],
       ["/api/v1/scenarios/xlm-payment/versions?unknown=1"],
       ["/api/v1/scenarios/xlm-payment/versions/1.5"],
       ["/api/v1/scenarios/xlm-payment/versions/1e2"],
@@ -622,6 +626,8 @@ describe("Esure API", () => {
       for (const url of [
         "/api/v1/scenarios/xlm-payment/versions?limit=1",
         "/api/v1/scenarios/xlm-payment/versions?limit=100",
+        "/api/v1/scenarios/xlm-payment/versions?cursor=1",
+        "/api/v1/scenarios/xlm-payment/versions?cursor=2147483647",
         "/api/v1/scenarios/xlm-payment/versions/1",
         "/api/v1/scenarios/xlm-payment/versions/1/export?format=json",
       ]) {
