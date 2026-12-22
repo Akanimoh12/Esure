@@ -67,6 +67,12 @@ Returns the public scenario definition or `404` when it is unavailable.
 These read-only routes require explicitly enabled PostgreSQL published mode.
 Public scenario create, update, archive, and delete routes remain disabled.
 
+The history `cursor` query parameter is optional. It must be a canonical
+decimal integer with no leading zeroes, greater than `0` and at most
+`2147483647`. Zero, signed or fractional values, leading zeroes, duplicate
+query parameters, and values outside the signed 32-bit integer range return
+`400 INVALID_REQUEST` before database access.
+
 ## Start a run
 
 ### `POST /api/v1/runs`

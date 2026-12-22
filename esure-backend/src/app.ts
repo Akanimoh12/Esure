@@ -86,7 +86,7 @@ const historyQuerySchema = {
   additionalProperties: false,
   properties: {
     limit: { type: "string", minLength: 1, maxLength: 3, pattern: "^[0-9]+$" },
-    cursor: { type: "string", minLength: 1, maxLength: 10, pattern: "^[0-9]+$" },
+    cursor: { type: "string", minLength: 1, maxLength: 10, pattern: "^[1-9][0-9]*$" },
   },
 } as const;
 
@@ -514,8 +514,10 @@ function requestFingerprint(body: unknown): string {
  * to the same INVALID_REQUEST envelope used for shape failures.
  */
 function parseBoundedInt(value: string, minimum: number, maximum: number): number | undefined {
+  if (!/^[1-9][0-9]*$/.test(value)) return undefined;
+  if (value.length > 16) return undefined;
   const parsed = Number(value);
-  if (!Number.isInteger(parsed) || parsed < minimum || parsed > maximum) return undefined;
+  if (!Number.isSafeInteger(parsed) || parsed < minimum || parsed > maximum) return undefined;
   return parsed;
 }
 

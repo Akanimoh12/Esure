@@ -292,7 +292,11 @@ Lists all bundled scenarios available in ESURE.
 
 **Options:**
 
-- `--output json`: Output in JSON format
+- `--search <term>`: Filter by ID, name, or description (case-insensitive)
+- `--sort id`: Sort by scenario ID
+- `--output json`: Output a stable JSON envelope containing `filters` (`search` and `sort`) and `scenarios`, sorted by ID
+
+For example, `esure list --search payment --output json` reports the trimmed search term and ID sort in `filters`, alongside the matching scenario records.
 
 ### `esure validate <file>`
 
@@ -437,6 +441,17 @@ esure completions powershell | Out-File -Encoding UTF8 "$HOME\Documents\PowerShe
 esure completions powershell | Invoke-Expression
 ```
 
+PowerShell completion is bounded to bundled scenario IDs and the CLI command
+surface. To remove a permanent profile completion, remove the generated
+`.ps1` line and block from `$PROFILE`, then start a new PowerShell session:
+
+```powershell
+Remove-Item "$HOME\Documents\PowerShell\esure_completions.ps1" -ErrorAction SilentlyContinue
+```
+
+Also remove the corresponding `. "$HOME\Documents\PowerShell\esure_completions.ps1"`
+line from `$PROFILE` if it was added manually.
+
 PowerShell completion uses `Register-ArgumentCompleter` with native command support. All command names and option flags are single-quoted so names containing hyphens (e.g. `--fail-fast`, `--report-file`) work correctly without word-splitting. File path completion for `run`, `validate`, and `init` automatically quotes paths that contain spaces.
 
 Completion snapshots for all four shells are stored in `snapshots/` and can be regenerated with:
@@ -455,7 +470,24 @@ the backend package, and a supported Node.js version.
 esure doctor
 ```
 
-Exit code is `0` when all checks pass, `1` otherwise.
+Exit code is `0` for pass, `1` for warning, and `2` for failure. With
+`--output json`, the result is a stable envelope:
+
+```json
+{
+  "status": "pass",
+  "ok": true,
+  "exitCode": 0,
+  "checks": [
+    { "id": "node", "label": "Node.js >= 20", "status": "pass", "detail": "v20.0.0" },
+    { "id": "compiled-cli", "label": "Compiled CLI artifact (dist/cli.js)", "status": "pass" },
+    { "id": "backend-package", "label": "@esure/backend package", "status": "pass" }
+  ]
+}
+```
+
+No environment variables or secrets are included. Warnings do not mix human
+error text into JSON output.
 
 ## Examples
 

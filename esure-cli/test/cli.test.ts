@@ -255,7 +255,10 @@ describe("CLI commands", () => {
 
   it("lists scenarios as JSON", async () => {
     expect(await invokeCli("list", "--output", "json")).toBe(0);
-    expect(JSON.parse(stdout.join("\n"))).toEqual({ scenarios: catalog });
+    expect(JSON.parse(stdout.join("\n"))).toEqual({
+      filters: { search: null, sort: "id" },
+      scenarios: catalog,
+    });
   });
 
   it.each(["human", "json"])("reports registry errors in %s format", async (format) => {
@@ -274,8 +277,20 @@ describe("CLI commands", () => {
     mocks.list.mockReturnValue(multiCatalog);
     expect(await invokeCli("list", "--search", "XLM", "--output", "json")).toBe(0);
     const result = JSON.parse(stdout.join("\n"));
+    expect(result.filters).toEqual({ search: "XLM", sort: "id" });
     expect(result.scenarios).toHaveLength(1);
     expect(result.scenarios[0].id).toBe("xlm-payment");
+  });
+
+  it("reports combined list filters and returns sorted JSON scenarios", async () => {
+    mocks.list.mockReturnValue(multiCatalog);
+    expect(await invokeCli("list", "--search", "payment", "--sort", "id", "--output", "json")).toBe(0);
+    const result = JSON.parse(stdout.join("\n"));
+    expect(result.filters).toEqual({ search: "payment", sort: "id" });
+    expect(result.scenarios.map((entry: { id: string }) => entry.id)).toEqual([
+      "issued-asset-payment",
+      "xlm-payment",
+    ]);
   });
 
   it("trims whitespace in the search term", async () => {
@@ -290,6 +305,7 @@ describe("CLI commands", () => {
     mocks.list.mockReturnValue(multiCatalog);
     expect(await invokeCli("list", "--search", "zzz-no-match", "--output", "json")).toBe(0);
     const result = JSON.parse(stdout.join("\n"));
+    expect(result.filters).toEqual({ search: "zzz-no-match", sort: "id" });
     expect(result.scenarios).toEqual([]);
   });
 
@@ -1288,6 +1304,18 @@ describe("#68 ASCII status markers", () => {
     expect(out).toContain("_esure()");
     expect(out).toContain("list");
     expect(out).toContain("doctor");
+  });
+
+  it("doctor emits a stable secret-free JSON report", async () => {
+    expect(await invokeCli("doctor", "--output", "json")).toBeGreaterThanOrEqual(0);
+    const report = JSON.parse(stdout.join("\n"));
+    expect(report).toEqual(expect.objectContaining({
+      status: expect.stringMatching(/^(pass|warning|fail)$/),
+      ok: expect.any(Boolean),
+      exitCode: expect.any(Number),
+      checks: expect.any(Array),
+    }));
+    expect(stdout.join("\n")).not.toMatch(/DATABASE_|SECRET|PASSWORD|TOKEN/);
   });
 
   it("completions rejects an unsupported shell", async () => {
