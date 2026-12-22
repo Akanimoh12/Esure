@@ -3,11 +3,13 @@
 import {
   readFile as readFilePromises,
   writeFile as writeFilePromises,
+  open as openFile,
   rename as renameFile,
   unlink as unlinkFile,
   access as accessFile,
   stat as statFile,
 } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import { readdirSync, statSync, existsSync, readFileSync } from "node:fs";
 import { extname, resolve, dirname, join, basename } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -162,13 +164,14 @@ function statusMarker(status: string, m: Markers): string {
 // ─────────────────────────────────────────────────────────────────────────────
 
 const HELP_TEXT: Record<string, string> = {
-  list: `Usage: esure list [--search <term>] [--sort id] [--ascii]
+  list: `Usage: esure list [--search <term>] [--sort id] [--output <human|json>] [--ascii]
 
 List available bundled scenarios.
 
 Options:
   --search <term>    Filter by ID, name, or description (case-insensitive)
   --sort id          Sort results alphabetically by ID
+  --output <format>  Output format: human (default) or json; JSON includes filters and sorts by ID
   --ascii            Use ASCII status markers`,
 
   show: `Usage: esure show <scenario-id>
@@ -516,19 +519,18 @@ async function listCommand(options: CliOptions): Promise<number> {
   try {
     const registry = createScenarioRegistry();
     let scenarios = registry.list();
+    const search = options.search?.trim() || null;
 
-    if (options.search) {
-      const term = options.search.trim().toLowerCase();
-      if (term) {
-        scenarios = scenarios.filter((scenario) =>
-          scenario.id.toLowerCase().includes(term) ||
-          scenario.name.toLowerCase().includes(term) ||
-          scenario.description.toLowerCase().includes(term)
-        );
-      }
+    if (search) {
+      const term = search.toLowerCase();
+      scenarios = scenarios.filter((scenario) =>
+        scenario.id.toLowerCase().includes(term) ||
+        scenario.name.toLowerCase().includes(term) ||
+        scenario.description.toLowerCase().includes(term)
+      );
     }
 
-    if (options.sort === "id") {
+    if (options.sort === "id" || options.output === "json") {
       scenarios = [...scenarios].sort((left, right) => left.id.localeCompare(right.id));
     }
 
@@ -536,6 +538,7 @@ async function listCommand(options: CliOptions): Promise<number> {
       console.log(
         JSON.stringify(
           {
+            filters: { search, sort: "id" },
             scenarios: scenarios.map((s) => ({
               id: s.id,
               version: s.version,
@@ -1040,25 +1043,44 @@ async function writeArtifactFile(
   label: string,
 ): Promise<void> {
   if (!overwrite) {
+    let exists = false;
     try {
       await accessFile(filePath);
+      exists = true;
+    } catch (err: unknown) {
+      if (!(err instanceof Error && "code" in err && err.code === "ENOENT")) throw err;
+    }
+    if (exists) {
       const cap = label.charAt(0).toUpperCase() + label.slice(1);
       throw new Error(`${cap} file "${filePath}" already exists. Use --overwrite to replace it.`);
-    } catch (err: unknown) {
-      if (err instanceof Error && err.message.includes("already exists")) throw err;
-      // ENOENT means the file does not exist — proceed.
     }
   }
 
   const dir = dirname(filePath);
   const base = basename(filePath);
-  const tmpPath = join(dir, `.${base}.tmp${Date.now()}`);
+  const tmpPath = join(dir, `.${base}.tmp-${randomUUID()}`);
+  let tempCreated = false;
 
   try {
-    await writeFilePromises(tmpPath, content, "utf-8");
+    const tempFile = await openFile(tmpPath, "wx");
+    tempCreated = true;
+    try {
+      await tempFile.writeFile(content, "utf-8");
+    } finally {
+      await tempFile.close();
+    }
     await renameFile(tmpPath, filePath);
+    tempCreated = false;
   } catch (err: unknown) {
-    try { await unlinkFile(tmpPath); } catch { /* ignore */ }
+    if (tempCreated) {
+      try {
+        await unlinkFile(tmpPath);
+      } catch (cleanupError: unknown) {
+        if (!(cleanupError instanceof Error && "code" in cleanupError && cleanupError.code === "ENOENT")) {
+          throw new AggregateError([err, cleanupError], `Error writing ${label} file and cleaning up its temporary file.`);
+        }
+      }
+    }
     throw new Error(`Error writing ${label} file: ${err instanceof Error ? err.message : String(err)}`);
   }
 }
