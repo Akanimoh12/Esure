@@ -2,13 +2,40 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter, usePathname, useSearchParams } from "next/navigation";
-import { ApiError, downloadReport, getRun, listScenarios, startRun, type JsonValue, type RunReport, type ScenarioSummary } from "@/lib/api";
-import { ApiError, RateLimitError, downloadScenarioDefinition, getRun, getScenario, listScenarios, startRun, type JsonValue, type RunReport, type ScenarioDetail, type ScenarioSummary } from "@/lib/api";
+import {
+  ApiError,
+  RateLimitError,
+  buildComparisonArtifact,
+  compareReports,
+  downloadReport,
+  downloadScenarioDefinition,
+  getRun,
+  getScenario,
+  getScenarioVersion,
+  getScenarioVersions,
+  listScenarios,
+  ERROR_CATEGORY_LABELS,
+  getRetryabilityLabel,
+  MAX_REPORT_FILE_BYTES,
+  parseReportJson,
+  sanitizeErrorMessage,
+  startRun,
+  type AssertionComparison,
+  type ComparisonArtifact,
+  type JsonValue,
+  type ReportComparison,
+  type RunReport,
+  type ScenarioDetail,
+  type ScenarioSummary,
+  type ScenarioVersionSummary,
+} from "@/lib/api";
 
-import { parseFavorites } from "@/lib/favorites";
+import { readFavorites, writeFavorites, FAVORITES_STORAGE_KEY } from "@/lib/favorites";
 
 const RECENT_RUNS_STORAGE_KEY = "esure:recent-runs";
 const RECENT_RUNS_MAX = 20;
+
+const terminalStatuses = new Set(["passed", "failed"]);
 
 interface RecentRunEntry { id: string; scenarioId: string; timestamp: number; }
 
@@ -58,6 +85,8 @@ export const FILTER_OPTIONS: { key: ScenarioFilter; label: string }[] = [
   { key: "favorites", label: "Favorites" },
 ];
 
+export type ReportFilter = "all" | "failed";
+export type SortOrder = "name-asc" | "name-desc" | "id-asc";
 
 export const REPORT_FILTER_OPTIONS: { key: ReportFilter; label: string }[] = [
   { key: "all", label: "All" },
@@ -70,13 +99,13 @@ export const SORT_OPTIONS: { key: SortOrder; label: string }[] = [
   { key: "id-asc", label: "ID A–Z" },
 ];
 
-export function filterScenario(scenario: ScenarioSummary, filter: ScenarioFilter): boolean {
+export function filterScenario(scenario: ScenarioSummary, filter: ScenarioFilter, favoriteIds: Set<string> = new Set()): boolean {
   if (filter === "all") return true;
   const text = `${scenario.id} ${scenario.name} ${scenario.description}`.toLowerCase();
   if (filter === "xlm") return text.includes("xlm");
   if (filter === "issued-asset") return text.includes("issued") || text.includes("testusd") || scenario.id === "issued-asset-payment";
   if (filter === "expected-failure") return text.includes("fail") || text.includes("missing-trustline") || scenario.id === "missing-trustline";
-  if (filter === "favorites") return favorites.has(scenario.id);
+  if (filter === "favorites") return favoriteIds.has(scenario.id);
   return true;
 }
 
@@ -116,8 +145,6 @@ function parseCategory(value: string | null): ScenarioFilter {
 
 export function Dashboard() {
   const [scenarios, setScenarios] = useState<ScenarioSummary[]>([]);
-  const [filter, setFilter] = useState<ScenarioFilter>("all");
-  const [favorites, setFavorites] = useState<string[]>([]);
   const [favoritesLoaded, setFavoritesLoaded] = useState(false);
   const [selectedId, setSelectedId] = useState<string>("");
   const [run, setRun] = useState<RunReport | null>(null);
@@ -263,12 +290,12 @@ export function Dashboard() {
   const [restorationError, setRestorationError] = useState<string | null>(null);
 
   useEffect(() => {
-    setFavorites(readFavorites());
+    setFavorites(new Set(readFavorites()));
     setFavoritesLoaded(true);
   }, []);
 
   useEffect(() => {
-    if (favoritesLoaded) writeFavorites(favorites);
+    if (favoritesLoaded) writeFavorites([...favorites]);
   }, [favorites, favoritesLoaded]);
 
   useEffect(() => {
@@ -581,12 +608,6 @@ export function Dashboard() {
     }
   }
 
-  function toggleFavorite(scenarioId: string) {
-    setFavorites((current) => current.includes(scenarioId)
-      ? current.filter((id) => id !== scenarioId)
-      : [...current, scenarioId]);
-  }
-
   async function handleRun() {
     if (!selectedId || selectedVersion === undefined) return;
     setIsOffline(false);
@@ -635,12 +656,34 @@ export function Dashboard() {
       } else {
         updated.add(scenarioId);
       }
-      saveFavorites(updated);
+      writeFavorites([...updated]);
       return updated;
     });
   }
 
-  const isRunning = !!run && !TERMINAL_STATUSES.has(run.status);
+  async function handleImportReport(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setImportError(null);
+    try {
+      const text = await file.text();
+      const report = parseReportJson(text, MAX_REPORT_FILE_BYTES);
+      setRun(report);
+      setIsOffline(true);
+      setViewMode("report");
+      e.target.value = "";
+    } catch (err) {
+      setImportError(err instanceof Error ? err.message : "Failed to import report.");
+    }
+  }
+
+  function handleExitOffline() {
+    setIsOffline(false);
+    setImportError(null);
+    setRun(null);
+  }
+
+  const isRunning = !!run && !terminalStatuses.has(run.status);
 
   return (
     <main>
@@ -890,7 +933,7 @@ export function Dashboard() {
                     setPreviewId(previewId === scenario.id ? null : scenario.id);
                   }}
                 >
-                  {favorites.includes(scenario.id) ? "★" : "☆"}
+                  {favorites.has(scenario.id) ? "★" : "☆"}
                 </button>
               </div>
             ))
@@ -1144,8 +1187,8 @@ export function Dashboard() {
   );
 }
 
-function RunView({ run, reportFilter, scenarioName }: { run: RunReport; reportFilter: ReportFilter; scenarioName: string }) {
-  const isTerminal = TERMINAL_STATUSES.has(run.status);
+function RunView({ run, reportFilter, scenarioName, isOffline }: { run: RunReport; reportFilter: ReportFilter; scenarioName: string; isOffline: boolean }) {
+  const isTerminal = terminalStatuses.has(run.status);
   const [now, setNow] = useState(() => Date.now());
   const [downloading, setDownloading] = useState(false);
   const [downloadError, setDownloadError] = useState<string | null>(null);
@@ -1275,11 +1318,6 @@ function RunView({ run, reportFilter, scenarioName }: { run: RunReport; reportFi
           </div>
         ))}
         {run.assertions.map((assertion, index) => (
-          <AssertionRow
-            key={`${assertion.type}-${index}`}
-            assertion={assertion}
-            hidden={reportFilter === "failed" && assertion.status !== "failed"}
-          />
           <AssertionRow key={`${assertion.type}-${index}`} assertion={assertion} reportFilter={reportFilter} />
         ))}
         {run.error && (
@@ -1533,13 +1571,18 @@ function ReportComparisonView({ currentRun }: { currentRun: RunReport | null }) 
               <span className="label">ASSERTION DIFFERENCES ({comparison.assertions.length})</span>
             </div>
             {comparison.assertions.map((a) => (
-              <div key={a.key} className="assertion report-row">
+              <div key={a.key} className={`assertion report-row ${a.evidenceChanged ? "assertion--evidence-changed" : ""}`}>
                 <span className={`step-dot ${a.statusB || a.statusA || "failed"}`}><CheckIcon /></span>
                 <div>
-                  <span className="label">{a.key} / {a.statusChange.toUpperCase()}</span>
+                  <span className="label">{a.key} / {a.statusChange.toUpperCase()}{a.evidenceChanged ? " · evidence changed" : ""}</span>
                   <strong>{a.type}</strong>
                   <p style={{ margin: "4px 0 0", fontSize: "12px", color: "var(--muted)" }}>
-                    Report A: <code>{a.statusA ?? "none"}</code> | Report B: <code>{a.statusB ?? "none"}</code>
+                    Report A: <code>{a.statusA ?? "none"}</code> | Report B: <code>{a.statusB ?? "none"}</code>{a.evidenceChanged && (
+                      <>
+                        <br />
+                        <span style={{ fontSize: "11px", color: "#b45309" }}>Expected/actual evidence differs between reports.</span>
+                      </>
+                    )}
                   </p>
                 </div>
               </div>
@@ -1565,6 +1608,9 @@ function ReportComparisonView({ currentRun }: { currentRun: RunReport | null }) 
           </div>
         </div>
       ) : null}
+    </div>
+  )
+}
 /** Download a comparison as a versioned JSON artifact (#202). */
 function ComparisonDownloadButton({
   reportA,
@@ -1586,8 +1632,8 @@ function ComparisonDownloadButton({
         /** Comparison format version — bump when the shape changes. */
         version: 1,
         generatedAt: new Date().toISOString(),
-        reportA: { id: reportA!.id, scenarioId: reportA!.scenarioId, scenarioVersion: reportA!.scenarioVersion, status: reportA!.status, durationMs: reportA!.durationMs ?? null },
-        reportB: { id: reportB!.id, scenarioId: reportB!.scenarioId, scenarioVersion: reportB!.scenarioVersion, status: reportB!.status, durationMs: reportB!.durationMs ?? null },
+        reportA: { id: reportA!.id, scenarioId: reportA!.scenarioId, scenarioVersion: reportA!.scenarioVersion, status: reportA!.status, createdAt: reportA!.createdAt, completedAt: reportA!.completedAt ?? null },
+        reportB: { id: reportB!.id, scenarioId: reportB!.scenarioId, scenarioVersion: reportB!.scenarioVersion, status: reportB!.status, createdAt: reportB!.createdAt, completedAt: reportB!.completedAt ?? null },
         comparison: comparison!,
       };
       const blob = new Blob([JSON.stringify(artifact, null, 2)], { type: "application/json" });
@@ -1619,18 +1665,16 @@ function ComparisonDownloadButton({
 }
 
 // #34 — Expandable assertion row with expected / actual values
-function AssertionRow({ assertion, hidden }: { assertion: import("@/lib/api").AssertionResult; hidden?: boolean }) {
 function AssertionRow({ assertion, reportFilter }: { assertion: import("@/lib/api").AssertionResult; reportFilter?: ReportFilter }) {
   const [expanded, setExpanded] = useState(false);
   const hasDiff = assertion.expected !== undefined || assertion.actual !== undefined;
   const isFailed = assertion.status === "failed";
 
   return (
-    <div className={`assertion report-row ${isFailed && hasDiff ? "assertion--has-diff" : ""}`} hidden={hidden}>
     <div className={`assertion report-row ${isFailed && hasDiff ? "assertion--has-diff" : ""}`} hidden={reportFilter === "failed" && assertion.status !== "failed"}>
       <span className={`step-dot ${assertion.status}`}><CheckIcon /></span>
       <div className="assertion-body">
-        <span className="label">ASSERTION / {assertion.type}</span>
+        <span className="label">{assertion.subjectRef ? `${assertion.subjectRef} / ` : ""}ASSERTION / {assertion.type}</span>
         <span className="print-status-label">{titleCase(assertion.status)}</span>
         <strong>{assertion.message}</strong>
         {hasDiff && (

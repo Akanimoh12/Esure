@@ -24,7 +24,7 @@ ESURE includes 35 bundled scenarios for Testnet integration testing:
 | `offer-replacement` | Place a resting sell offer, then update it by reusing the same account and offer ID | Pass; exactly one resting offer reports the replacement amount and price |
 | `offer-self-crossing` | Cross a market-maker offer from another account, then attempt to cross the account's own offer | Pass for the cross trade; controlled `tx_failed/op_too_few_offers` self-cross failure with exact balances |
 | `path-payment` | Create EUR/XLM and USDC/EUR offers and send XLM through EUR to deliver USDC | Pass on Testnet |
-| `path-payment-direct` | Convert XLM to USDC across one direct offer with an empty intermediate path | Pass; recipient receives exactly 5 USDC |
+| `path-payment-direct` | Convert XLM to USDC across one direct offer with an empty intermediate path | Pass; recipient receives exactly 5 USDC and the sender spends exactly 5 XLM plus the fee |
 | `path-payment-missing-trustline` | Path payment whose destination lacks the issued-asset trustline | Controlled `tx_failed/op_no_trust` failure; recipient balance unchanged |
 | `path-payment-multi-hop` | Strict-send XLM through EUR and GBP to deliver USDC across three chained offers | Pass; recipient USDC increases by exactly 3 |
 | `path-payment-no-liquidity` | Path payment whose intermediate asset has an unfunded issuer and no offers | Controlled `tx_failed/op_no_issuer` failure; recipient balance unchanged |
@@ -107,6 +107,22 @@ orderbook offer with an empty intermediate `path` array: the sender sends at
 most 10 XLM, the market-maker sells USDC for XLM at price 1, and the recipient
 ends with exactly 5 USDC. An empty path is valid Schema v1 input; it means the
 send and destination assets must share one direct offer instead of a hop chain.
+
+The fixture also checks both sides of the conversion in stroops, with no
+floating-point math:
+
+- **Destination receipt.** `balanceChangedBy` asserts that the recipient's USDC
+  line moved by exactly `+5`. For a strict-receive payment that is
+  `destAmount`, which Stellar delivers exactly or not at all.
+- **Source spend.** `feeAwareNativeBalanceDelta` asserts that the sender's XLM
+  moved by exactly `amount - fee_charged`. Here `amount` is `-5`, the XLM that
+  the single price-1 offer consumed, and `fee_charged` is the fee from the
+  `pay-usdc-direct` result, recorded on that step. `sendMax` (10 XLM) is only a
+  cap; it is never the expected spend.
+
+The sender signs nothing except the path payment, so its whole native delta
+belongs to that one step. A sender that is charged one stroop more, or a run
+that ignores the fee, fails the assertion.
 
 `path-payment-sendmax-exceeded` keeps the same bounded route that
 `path-payment` uses successfully, then lowers the strict-receive `sendMax` to

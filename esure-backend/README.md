@@ -28,7 +28,25 @@ npm test           # run unit/API tests
 npm run typecheck  # check types without emitting files
 npm run check      # typecheck and test
 npm run bench:stores -- 833 20 # offline bounded-store latency benchmark
+npm run db:migrate:rollback-rehearse # read-only rollback verification
 ```
+
+### Migration rollback rehearsal
+
+Before a rollback, take a database backup or point-in-time snapshot. Rehearsal
+is read-only: it verifies applied migrations against the migration files,
+requires a matching `.down.sql` file, and reports destructive SQL operations.
+
+```bash
+export DATABASE_MIGRATION_URL='postgresql://esure_migrations:CHANGE_ME@localhost:5432/esure'
+npm run db:migrate:rollback-rehearse
+```
+
+Exit code `0` means every applied migration has a reviewed non-destructive
+down migration, `1` means the report found missing or destructive down
+migrations, and `2` means the rehearsal could not run. This command never
+executes rollback SQL. Operator-controlled execution must be performed
+separately in a maintenance window after backup verification.
 
 On Windows, embedded PostgreSQL integration tests (including the Postgres
 run-store integration suite) are skipped when the required Visual C++ runtime
@@ -42,7 +60,9 @@ graceful shutdown to 30 seconds, and concurrent execution to two runs. The
 shutdown deadline can be configured from 1 to 120 seconds with
 `SHUTDOWN_TIMEOUT_MS`. Request rates, in-memory retention, body size, and
 concurrency are configurable through the bounded values documented in
-`.env.example`.
+`.env.example`; the complete defaults, ranges, and secret-handling rules for
+every variable live in the
+[environment variable reference](../esure-docs/CONFIGURATION.md).
 
 ## Initial endpoints
 

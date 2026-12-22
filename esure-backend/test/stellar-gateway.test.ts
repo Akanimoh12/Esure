@@ -8,6 +8,7 @@ import {
   canonicalDecimal,
   isExpectedMissingTrustlineError,
   matchesFailure,
+  minimumReserveStroops,
   normalizeStellarError,
   signalSleep,
   StellarTestnetGateway,
@@ -44,6 +45,40 @@ describe("balanceDeltaAssertion", () => {
 
   it("reports the actual delta when it differs", () => {
     expect(balanceDeltaAssertion("10", "14.5", "5", "ok")).toMatchObject({ status: "failed", actual: "4.5" });
+  });
+});
+
+describe("minimum reserve stroop arithmetic (#530)", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it("uses exact integer stroops at trustline and offer subentry boundaries", () => {
+    expect(minimumReserveStroops("5000000", 0)).toBe("10000000");
+    expect(minimumReserveStroops("5000000", 1)).toBe("15000000");
+    expect(minimumReserveStroops("5000000", 2)).toBe("20000000");
+    expect(minimumReserveStroops("999999999", 1000000)).toBe("1000001998999998");
+  });
+
+  it("checks Horizon subentry counts at each trustline and offer lifecycle checkpoint", async () => {
+    const counts = [1, 2, 1, 0];
+    vi.spyOn(Horizon.Server.prototype, "accounts").mockReturnValue({
+      accountId: () => ({ call: async () => ({ subentry_count: counts.shift()! }) }),
+    } as unknown as ReturnType<Horizon.Server["accounts"]>);
+    vi.spyOn(Horizon.Server.prototype, "loadAccount").mockImplementation(async (key) =>
+      Object.assign(new Account(key, "1"), { balances: [] }) as unknown as Awaited<ReturnType<Horizon.Server["loadAccount"]>>,
+    );
+    vi.spyOn(Horizon.Server.prototype, "fetchTimebounds").mockResolvedValue({ minTime: 0, maxTime: 2_000_000_000 });
+    vi.spyOn(Horizon.Server.prototype, "submitTransaction").mockImplementation(async () =>
+      ({ hash: "b".repeat(64), ledger: 400 }) as Horizon.HorizonApi.SubmitTransactionResponse,
+    );
+
+    const scenario = createScenarioRegistry().find("minimum-reserve-subentry-lifecycle")!;
+    scenario.accounts.forEach((account) => { account.fund = false; });
+    const result = await new StellarTestnetGateway("https://horizon.example", "https://friendbot.example").execute(scenario);
+    expect(result.assertions).toHaveLength(4);
+    expect(result.assertions.every((assertion) => assertion.status === "passed")).toBe(true);
+    expect(result.assertions.map((assertion) => (assertion.actual as Record<string, unknown>).minimumReserveStroops)).toEqual([
+      "15000000", "20000000", "15000000", "10000000",
+    ]);
   });
 });
 
@@ -91,6 +126,37 @@ describe("Stellar result-code normalization", () => {
       stellarOperationCodes: ["op_no_trust"],
     });
     expect(JSON.stringify(normalized)).not.toContain(secret);
+  });
+});
+
+describe("stale sequence scenario", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it("reports tx_bad_seq for the competing submission and confirms only one ledger operation", async () => {
+    let submissions = 0;
+    vi.spyOn(Horizon.Server.prototype, "loadAccount").mockImplementation(async (key) =>
+      // Both transactions are deliberately built against the same sequence.
+      Object.assign(new Account(key, "1"), { balances: [] }) as unknown as Awaited<ReturnType<Horizon.Server["loadAccount"]>>,
+    );
+    vi.spyOn(Horizon.Server.prototype, "fetchTimebounds").mockResolvedValue({ minTime: 0, maxTime: 2_000_000_000 });
+    vi.spyOn(Horizon.Server.prototype, "submitTransaction").mockImplementation(async () => {
+      submissions += 1;
+      if (submissions === 1) return { hash: "a".repeat(64), ledger: 101 } as Horizon.HorizonApi.SubmitTransactionResponse;
+      throw horizonError("tx_bad_seq", []);
+    });
+
+    const scenario = createScenarioRegistry().find("stale-sequence-after-competing-submission");
+    expect(scenario).toBeDefined();
+    const result = await new StellarTestnetGateway("https://horizon.example", "https://friendbot.example", { horizonRetry: { maxRetries: 0 } }).execute(scenario!);
+
+    expect(submissions).toBe(2); // one accepted operation and one rejected attempt
+    expect(result.steps).toMatchObject([
+      { id: "first-payment", status: "passed", transactionHash: "a".repeat(64), ledger: 101 },
+      { id: "stale-payment", status: "failed", stellarTransactionCode: "tx_bad_seq" },
+    ]);
+    expect(result.steps[1]).not.toHaveProperty("transactionHash");
+    expect(result.assertions.every((assertion) => assertion.status === "passed")).toBe(true);
+    expect(JSON.stringify(result)).not.toContain("result_xdr");
   });
 });
 
