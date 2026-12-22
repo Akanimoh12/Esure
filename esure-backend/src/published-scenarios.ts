@@ -62,8 +62,102 @@ interface VersionRow {
   created_at: Date | string;
 }
 
+export interface ScenarioVersionRetentionReport {
+  /** Number of scenarios inspected. */
+  scenarioCount: number;
+  /** Total versions across all scenarios. */
+  totalVersions: number;
+  /** Versions that would be retained (latest + referenced by runs). */
+  retainedVersions: number;
+  /** Versions that would be eligible for cleanup. */
+  eligibleVersions: number;
+  /** Per-scenario breakdown. */
+  scenarios: Array<{
+    scenarioId: string;
+    totalVersions: number;
+    retainedVersions: number;
+    eligibleVersions: number;
+    /** Version numbers that would be retained. */
+    retainedVersionNumbers: number[];
+    /** Version numbers that would be eligible for cleanup. */
+    eligibleVersionNumbers: number[];
+  }>;
+}
+
 export class PublishedScenarioRepository {
   constructor(private readonly database: Database) {}
+
+  /**
+   * Issue #429: Read-only dry-run retention analysis for scenario version
+   * history. Preserves the latest version per scenario and any version
+   * referenced by an existing run. Returns counts and version numbers
+   * without mutating any data.
+   *
+   * @param keepLatest - Number of most-recent versions to retain per scenario (default 1).
+   */
+  async retentionDryRun(keepLatest = 1): Promise<ScenarioVersionRetentionReport> {
+    const scenariosResult = await this.database.query<{ id: string; public_slug: string }>(
+      "SELECT id, public_slug FROM scenarios WHERE origin = 'bundled' ORDER BY public_slug"
+    );
+
+    const report: ScenarioVersionRetentionReport = {
+      scenarioCount: scenariosResult.rows.length,
+      totalVersions: 0,
+      retainedVersions: 0,
+      eligibleVersions: 0,
+      scenarios: [],
+    };
+
+    for (const scenario of scenariosResult.rows) {
+      const versionsResult = await this.database.query<{ version_number: number; id: string }>(
+        "SELECT sv.id, sv.version_number FROM scenario_versions sv WHERE sv.scenario_id = $1 ORDER BY sv.version_number DESC",
+        [scenario.id]
+      );
+
+      const allVersions = versionsResult.rows;
+      const totalVersions = allVersions.length;
+
+      // Determine which versions are referenced by runs.
+      const referencedResult = await this.database.query<{ version_number: number }>(
+        `SELECT DISTINCT sv.version_number
+         FROM scenario_versions sv
+         JOIN runs r ON r.scenario_version_id = sv.id
+         WHERE sv.scenario_id = $1`,
+        [scenario.id]
+      );
+      const referencedVersions = new Set(referencedResult.rows.map((r) => r.version_number));
+
+      // Retain: latest N versions + any referenced by runs.
+      const retainedSet = new Set<number>();
+      for (let i = 0; i < Math.min(keepLatest, allVersions.length); i++) {
+        retainedSet.add(allVersions[i]!.version_number);
+      }
+      for (const v of referencedVersions) {
+        retainedSet.add(v);
+      }
+
+      const retainedVersionNumbers = [...retainedSet].sort((a, b) => b - a);
+      const eligibleVersionNumbers = allVersions
+        .map((v) => v.version_number)
+        .filter((v) => !retainedSet.has(v))
+        .sort((a, b) => b - a);
+
+      report.totalVersions += totalVersions;
+      report.retainedVersions += retainedSet.size;
+      report.eligibleVersions += eligibleVersionNumbers.length;
+
+      report.scenarios.push({
+        scenarioId: scenario.public_slug,
+        totalVersions,
+        retainedVersions: retainedSet.size,
+        eligibleVersions: eligibleVersionNumbers.length,
+        retainedVersionNumbers,
+        eligibleVersionNumbers,
+      });
+    }
+
+    return report;
+  }
 
   async reconcile(registry: ScenarioRegistry): Promise<void> {
     for (const summary of registry.list()) {
