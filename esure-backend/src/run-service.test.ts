@@ -98,6 +98,7 @@ describe("RunService", () => {
   it("tracks active runs, capacity and draining rejections, terminal totals, and duration", async () => {
     let resolveExecution!: (result: { steps: StepResult[]; assertions: AssertionResult[] }) => void;
     let now = 1_000;
+    let monotonic = 0;
     const gateway: LedgerGateway = {
       execute: vi.fn(() => new Promise<{ steps: StepResult[]; assertions: AssertionResult[] }>((resolve) => {
         resolveExecution = resolve;
@@ -108,6 +109,8 @@ describe("RunService", () => {
       gateway,
       { maxConcurrentRuns: 1, runTimeoutMs: 60_000, stepTimeoutMs: 500 },
       () => now,
+      undefined,
+      () => monotonic,
     );
 
     await service.start(dummyScenario);
@@ -117,6 +120,7 @@ describe("RunService", () => {
 
     await vi.advanceTimersByTimeAsync(0);
     now = 1_600;
+    monotonic = 600;
     resolveExecution({ steps: [dummyStep], assertions: [dummyAssertion] });
     await vi.runAllTimersAsync();
 

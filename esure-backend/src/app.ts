@@ -19,7 +19,7 @@ export async function closeAfterDrain(app: { close: () => Promise<void>; runs: P
 }
 import type { AppConfig } from "./config.js";
 import type { LedgerGateway, RunReport, ValidatedScenario } from "./domain.js";
-import { RunCapacityError, RunDrainingError } from "./errors.js";
+import { isRetrySafeRunStartError, RunCapacityError, RunDrainingError } from "./errors.js";
 import { DatabaseUnavailableError } from "./database.js";
 import { openApiDocument } from "./openapi.js";
 import { FixedWindowRateLimiter } from "./rate-limiter.js";
@@ -54,7 +54,7 @@ const scenarioIdParamsSchema = {
 
 /**
  * Params schema for run routes that accept a runId path parameter.
- * Validates UUID v4 format before hitting the store, returning a stable 400
+ * Validates UUID syntax before hitting the store, returning a stable 400
  * instead of letting PostgreSQL reject the value mid-query. Issue #220.
  */
 const runIdParamsSchema = {
@@ -66,7 +66,7 @@ const runIdParamsSchema = {
       type: "string",
       minLength: 36,
       maxLength: 36,
-      pattern: "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+      pattern: "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$",
     },
   },
 } as const;
@@ -121,6 +121,8 @@ export function buildApp(options: BuildAppOptions): AppInstance {
   const idempotency = new IdempotencyStore<RunReport>(
     options.config.idempotencyMaxEntries,
     options.config.idempotencyRetentionMs,
+    clock,
+    isRetrySafeRunStartError,
   );
 
   app.addHook("onRequest", async (request, reply) => {
@@ -138,9 +140,6 @@ export function buildApp(options: BuildAppOptions): AppInstance {
   });
   const ledger = options.ledger ?? new StellarTestnetGateway(options.config.horizonUrl, options.config.friendbotUrl, {
     maxConcurrentFriendbotRequests: options.config.maxConcurrentFriendbotRequests,
-  });
-  const runs = new RunService(persistence.runStore ?? new InMemoryRunStore(options.config.maxStoredRuns, options.config.runRetentionMs), ledger, {
-    maxConcurrentRuns: options.config.maxConcurrentRuns, runTimeoutMs: options.config.runTimeoutMs, stepTimeoutMs: options.config.stepTimeoutMs,
   });
   const runs = new RunService(persistence.runStore ?? new InMemoryRunStore(options.config.maxStoredRuns, options.config.runRetentionMs, clock), ledger, {
     maxConcurrentRuns: options.config.maxConcurrentRuns, runTimeoutMs: options.config.runTimeoutMs, stepTimeoutMs: options.config.stepTimeoutMs,
@@ -329,16 +328,9 @@ export function buildApp(options: BuildAppOptions): AppInstance {
       if (outcome.status === "capacity") {
         return reply.code(503).send(apiError("IDEMPOTENCY_CAPACITY", "The idempotency store is at capacity. Retry without an Idempotency-Key or try again later.", request.id));
       }
-      // Both "created" and "existing" return the settled result of the original
-      // promise, which may be from a concurrent or prior request.
-      // Release the key on pre-admission failures (issue #215) so a subsequent
-      // request with the same key can succeed without being treated as a duplicate.
-      try {
-        return reply.code(202).send(await outcome.entry.result);
-      } catch (err) {
-        if (err instanceof RunCapacityError) idempotency.release(idempotencyKey);
-        throw err;
-      }
+      // Both "created" and "existing" return the original promise. The store
+      // releases only known pre-admission failures so same-key retries can start.
+      return reply.code(202).send(await outcome.entry.result);
     }
 
     return reply.code(202).send(await runs.start(scenario, request.id));
@@ -360,12 +352,7 @@ export function buildApp(options: BuildAppOptions): AppInstance {
       if (outcome.status === "capacity") {
         return reply.code(503).send(apiError("IDEMPOTENCY_CAPACITY", "The idempotency store is at capacity. Retry without an Idempotency-Key or try again later.", request.id));
       }
-      try {
-        return reply.code(202).send(await outcome.entry.result);
-      } catch (err) {
-        if (err instanceof RunCapacityError) idempotency.release(idempotencyKey);
-        throw err;
-      }
+      return reply.code(202).send(await outcome.entry.result);
     }
 
     return reply.code(202).send(await runs.start(scenario, request.id));

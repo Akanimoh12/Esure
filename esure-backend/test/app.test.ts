@@ -66,6 +66,26 @@ afterEach(async () => {
 });
 
 describe("Esure API", () => {
+  it("rejects malformed run IDs on status and report routes before store access", async () => {
+    const app = createApp();
+    const getRun = vi.spyOn(app.runs, "get");
+    const urls = [
+      "/api/v1/runs/not-a-uuid",
+      "/api/v1/runs/not-a-uuid/report",
+    ];
+
+    for (const url of urls) {
+      const response = await app.inject({ method: "GET", url });
+      expect(response.statusCode).toBe(400);
+      expect(response.json().error).toMatchObject({
+        code: "INVALID_REQUEST",
+        message: "The request did not match the API schema.",
+      });
+    }
+
+    expect(getRun).not.toHaveBeenCalled();
+  });
+
   it("reports Testnet health", async () => {
     const response = await createApp().inject({ method: "GET", url: "/health" });
     expect(response.statusCode).toBe(200);
@@ -729,10 +749,10 @@ describe("idempotency store — capacity and expiry via injected clock", () => {
     });
     expect(first.statusCode).toBe(202);
 
-    // Advance clock past the retention window so the entry expires.
-    now = 1_001;
+    // At the retention boundary the old entry expires and frees the slot.
+    now = 1_000;
 
-    // The same key should now be treated as a new entry — the slot is free.
+    // The same key should now be treated as a new entry and occupy the slot.
     const second = await app.inject({
       method: "POST",
       url: "/api/v1/runs",

@@ -127,7 +127,7 @@ describe("OpenAPI Contract Validation", () => {
     it("should return 404 for missing run", async () => {
       const result = await app.inject({
         method: "GET",
-        url: "/api/v1/runs/nonexistent",
+        url: "/api/v1/runs/00000000-0000-4000-8000-000000000001",
       });
 
       expect(result.statusCode).toBe(404);
