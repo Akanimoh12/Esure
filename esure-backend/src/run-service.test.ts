@@ -430,9 +430,12 @@ class FailingRunStore implements RunStore {
   }
 
   create(record: RunRecord): void {
-    if (this.failAt === "create") throw this.error;
+    if (this.failAt === "create") {
+      if (!this.#failedOnce) { this.#failedOnce = true; throw this.error; }
+    }
     this.inner.create(record);
   }
+  #failedOnce = false;
 
   get(id: string): RunRecord | undefined {
     return this.inner.get(id);

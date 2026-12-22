@@ -86,7 +86,7 @@ const historyQuerySchema = {
   additionalProperties: false,
   properties: {
     limit: { type: "string", minLength: 1, maxLength: 3, pattern: "^[0-9]+$" },
-    cursor: { type: "string", minLength: 1, maxLength: 10, pattern: "^[0-9]+$" },
+    cursor: { type: "string", minLength: 1, maxLength: 10, pattern: "^[1-9][0-9]*$" },
   },
 } as const;
 
@@ -139,9 +139,6 @@ export function buildApp(options: BuildAppOptions): AppInstance {
   const ledger = options.ledger ?? new StellarTestnetGateway(options.config.horizonUrl, options.config.friendbotUrl, {
     maxConcurrentFriendbotRequests: options.config.maxConcurrentFriendbotRequests,
   });
-  const runs = new RunService(persistence.runStore ?? new InMemoryRunStore(options.config.maxStoredRuns, options.config.runRetentionMs), ledger, {
-    maxConcurrentRuns: options.config.maxConcurrentRuns, runTimeoutMs: options.config.runTimeoutMs, stepTimeoutMs: options.config.stepTimeoutMs,
-  });
   const runs = new RunService(persistence.runStore ?? new InMemoryRunStore(options.config.maxStoredRuns, options.config.runRetentionMs, clock), ledger, {
     maxConcurrentRuns: options.config.maxConcurrentRuns, runTimeoutMs: options.config.runTimeoutMs, stepTimeoutMs: options.config.stepTimeoutMs,
   }, clock, options.runLogger ?? app.log);
@@ -192,6 +189,12 @@ export function buildApp(options: BuildAppOptions): AppInstance {
           "# HELP esure_db_pool_waiting Requests waiting for a pool client.",
           "# TYPE esure_db_pool_waiting gauge",
           `esure_db_pool_waiting ${pool.waitingCount}`,
+          "# HELP esure_db_pool_max Configured maximum pool clients.",
+          "# TYPE esure_db_pool_max gauge",
+          `esure_db_pool_max ${pool.maxCount}`,
+          "# HELP esure_db_pool_saturated Pool saturation state (1 saturated, 0 recovered).",
+          "# TYPE esure_db_pool_saturated gauge",
+          `esure_db_pool_saturated ${pool.saturated ? 1 : 0}`,
           "# HELP esure_db_pool_errors_total Pool idle-error events (sanitized count only).",
           "# TYPE esure_db_pool_errors_total counter",
           `esure_db_pool_errors_total ${pool.poolErrorCount}`,
@@ -207,8 +210,22 @@ export function buildApp(options: BuildAppOptions): AppInstance {
   app.get("/ready", async (_request, reply) => {
     if (runs.draining) return reply.code(503).send({ status: "unavailable", network: "testnet", reason: "draining" });
     const ready = await persistence.check();
-    if (!ready) return reply.code(503).send({ status: "unavailable", network: "testnet", database: "unavailable" });
-    return { status: "ready", network: "testnet", database: persistence.state === "disabled" ? "disabled" : "ready" };
+    if (!ready) {
+      const pool = persistence.database?.poolHealth();
+      return reply.code(503).send({
+        status: "unavailable",
+        network: "testnet",
+        database: "unavailable",
+        ...(pool ? { pool: { totalCount: pool.totalCount, idleCount: pool.idleCount, waitingCount: pool.waitingCount, maxCount: pool.maxCount, saturated: pool.saturated } } : {}),
+      });
+    }
+    const pool = persistence.database?.poolHealth();
+    return {
+      status: "ready",
+      network: "testnet",
+      database: persistence.state === "disabled" ? "disabled" : "ready",
+      ...(pool ? { pool: { totalCount: pool.totalCount, idleCount: pool.idleCount, waitingCount: pool.waitingCount, maxCount: pool.maxCount, saturated: pool.saturated } } : {}),
+    };
   });
   app.get("/openapi.json", async () => openApiDocument());
 
@@ -497,8 +514,10 @@ function requestFingerprint(body: unknown): string {
  * to the same INVALID_REQUEST envelope used for shape failures.
  */
 function parseBoundedInt(value: string, minimum: number, maximum: number): number | undefined {
+  if (!/^[1-9][0-9]*$/.test(value)) return undefined;
+  if (value.length > 16) return undefined;
   const parsed = Number(value);
-  if (!Number.isInteger(parsed) || parsed < minimum || parsed > maximum) return undefined;
+  if (!Number.isSafeInteger(parsed) || parsed < minimum || parsed > maximum) return undefined;
   return parsed;
 }
 
