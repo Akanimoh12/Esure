@@ -4,6 +4,9 @@ export interface ScenarioSummary {
   name: string;
   description: string;
   contentHash: string;
+  publishedAt?: string;
+  updatedAt?: string;
+  versionCount?: number;
   tags?: string[];
 }
 
@@ -162,7 +165,10 @@ function isScenarioSummary(value: unknown): value is ScenarioSummary {
     && value.version > 0
     && isString(value.name)
     && isString(value.description)
-    && isString(value.contentHash);
+    && isString(value.contentHash)
+    && (value.publishedAt === undefined || isString(value.publishedAt))
+    && (value.updatedAt === undefined || isString(value.updatedAt))
+    && (value.versionCount === undefined || isNonNegativeInteger(value.versionCount));
 }
 
 function isScenarioList(value: unknown): value is { items: ScenarioSummary[] } {
