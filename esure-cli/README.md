@@ -292,7 +292,11 @@ Lists all bundled scenarios available in ESURE.
 
 **Options:**
 
-- `--output json`: Output in JSON format
+- `--search <term>`: Filter by ID, name, or description (case-insensitive)
+- `--sort id`: Sort by scenario ID
+- `--output json`: Output a stable JSON envelope containing `filters` (`search` and `sort`) and `scenarios`, sorted by ID
+
+For example, `esure list --search payment --output json` reports the trimmed search term and ID sort in `filters`, alongside the matching scenario records.
 
 ### `esure validate <file>`
 
