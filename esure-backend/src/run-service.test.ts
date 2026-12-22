@@ -438,7 +438,11 @@ class FailingRunStore implements RunStore {
     return this.inner.get(id);
   }
 
-  update(id: string, patch: Partial<RunRecord>): void {
+  getVersioned(id: string) {
+    return this.inner.getVersioned(id);
+  }
+
+  update(id: string, patch: Partial<RunRecord>, expectedVersion: number): void {
     const isProgress = patch.steps !== undefined || patch.assertions !== undefined;
     const isFinalSuccess = patch.status === "passed";
     const isFinalFailure = patch.status === "failed";
@@ -447,7 +451,7 @@ class FailingRunStore implements RunStore {
     if (this.failAt === "finalSuccess" && isFinalSuccess) throw this.error;
     if (this.failAt === "finalFailure" && isFinalFailure) throw this.error;
 
-    this.inner.update(id, patch);
+    this.inner.update(id, patch, expectedVersion);
   }
 }
 

@@ -39,13 +39,14 @@ import { embeddedPostgresAvailable, startEmbeddedPostgres, type EmbeddedPostgres
     await store.create(run);
     expect(await store.get(run.id)).toEqual(run);
     expect(await new PostgresRunStore(database, 60_000).get(run.id)).toEqual(run);
+    expect(await store.getVersioned(run.id)).toMatchObject({ report: run, revision: 0 });
 
     const updated = await store.update(run.id, {
       status: "passed",
       completedAt: new Date().toISOString(),
       steps: [{ id: "pay", type: "payment", status: "passed", message: "Confirmed." }],
       summary: { stepsPassed: 1, stepsFailed: 0, assertionsPassed: 0, assertionsFailed: 0 },
-    });
+    }, 0);
     expect(updated).toMatchObject({ id: run.id, status: "passed", steps: [{ id: "pay", status: "passed" }] });
     expect(await store.get(run.id)).toEqual(updated);
   });
@@ -138,10 +139,11 @@ import { embeddedPostgresAvailable, startEmbeddedPostgres, type EmbeddedPostgres
   it("rejects updates whose version no longer matches (optimistic concurrency)", async () => {
     const run = report();
     await store.create(run);
-    await store.get(run.id); // observe version 0
+    const observed = await store.getVersioned(run.id);
+    expect(observed?.revision).toBe(0);
     // A concurrent writer bumps the stored version out from under this store.
     await database.query(`UPDATE runs SET version = version + 1 WHERE run_id = $1`, [run.id]);
-    await expect(store.update(run.id, { status: "passed" })).rejects.toThrow(
+    await expect(store.update(run.id, { status: "passed" }, observed!.revision)).rejects.toThrow(
       /was modified by another writer/,
     );
     // The rejected update must not have changed the report.
@@ -214,6 +216,7 @@ import { embeddedPostgresAvailable, startEmbeddedPostgres, type EmbeddedPostgres
     expect(await store.pruneExpired(10)).toBe(0);
     expect(await store.get(active.id)).toEqual(active);
   });
+
 });
 
 function report(overrides: Partial<RunReport> = {}): RunReport {
