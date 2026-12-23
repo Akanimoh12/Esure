@@ -47,7 +47,15 @@ export type ScenarioAsset =
 export type ScenarioStep =
   | { id: string; type: "changeTrust"; account: string; asset: string; limit?: string }
   | { id: string; type: "payment"; from: string; to: string; asset: string; amount: string; memo?: string }
-  | { id: string; type: "manageSellOffer"; account: string; sellingAsset: string; buyingAsset: string; amount: string; price: string }
+  /**
+   * Places or updates a sell offer. When `replaceOfferStep` is omitted the
+   * operation creates a new resting offer. When present, it must reference an
+   * earlier `manageSellOffer` step on the same account with the same selling
+   * and buying assets: the runner reuses that step's resting offer ID so
+   * Stellar replaces the offer (updated amount and price) instead of creating
+   * a second resting offer.
+   */
+  | { id: string; type: "manageSellOffer"; account: string; sellingAsset: string; buyingAsset: string; amount: string; price: string; replaceOfferStep?: string }
   | { id: string; type: "pathPaymentStrictReceive"; from: string; to: string; sendAsset: string; sendMax: string; destAsset: string; destAmount: string; path: string[] }
   | {
       id: string;
@@ -92,7 +100,10 @@ export type ScenarioAssertion =
   | { type: "trustlineAuthorized"; account: string; asset: string; authorized: boolean }
   | { type: "accountExists" | "accountMissing"; account: string }
   | { type: "feeAwareNativeBalanceDelta"; account: string; asset: string; amount: string; step: string }
-  | { type: "minimumReserveAtStep"; account: string; step: string; baseReserveStroops: string; subentryCount: number };
+  /** Reads the resting offer placed or replaced by a manageSellOffer step from Horizon and compares its amount and price exactly (canonical decimals). */
+  | { type: "offerMatches"; step: string; amount: string; price: string }
+  /** Counts the account's resting offers, optionally restricted to one selling/buying asset pair; both asset filters must be present together or omitted together. */
+  | { type: "offerCountEquals"; account: string; sellingAsset?: string; buyingAsset?: string; count: number };
 
 export interface ScenarioDefinition {
   schemaVersion: 1;

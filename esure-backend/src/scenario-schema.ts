@@ -1,5 +1,5 @@
 import { Ajv, type ErrorObject } from "ajv";
-import type { ScenarioAssertion, ScenarioDefinition } from "./domain.js";
+import type { ScenarioAssertion, ScenarioDefinition, ScenarioStep } from "./domain.js";
 import { isTextMemo, TEXT_MEMO_MAX_BYTES } from "./text-memo.js";
 
 export const SCENARIO_LIMITS = {
@@ -47,7 +47,7 @@ export const scenarioSchemaV1 = {
       items: { oneOf: [
         { type: "object", additionalProperties: false, required: ["id", "type", "account", "asset"], properties: { id, type: { const: "changeTrust" }, account: id, asset: id, limit: nonNegativeAmount } },
         { type: "object", additionalProperties: false, required: ["id", "type", "from", "to", "asset", "amount"], properties: { id, type: { const: "payment" }, from: id, to: id, asset: id, amount: positiveAmount, memo } },
-        { type: "object", additionalProperties: false, required: ["id", "type", "account", "sellingAsset", "buyingAsset", "amount", "price"], properties: { id, type: { const: "manageSellOffer" }, account: id, sellingAsset: id, buyingAsset: id, amount: positiveAmount, price: positiveAmount } },
+        { type: "object", additionalProperties: false, required: ["id", "type", "account", "sellingAsset", "buyingAsset", "amount", "price"], properties: { id, type: { const: "manageSellOffer" }, account: id, sellingAsset: id, buyingAsset: id, amount: positiveAmount, price: positiveAmount, replaceOfferStep: id } },
         { type: "object", additionalProperties: false, required: ["id", "type", "from", "to", "sendAsset", "sendMax", "destAsset", "destAmount", "path"], properties: { id, type: { const: "pathPaymentStrictReceive" }, from: id, to: id, sendAsset: id, sendMax: positiveAmount, destAsset: id, destAmount: positiveAmount, path: { type: "array", maxItems: 5, items: id } } },
         { type: "object", additionalProperties: false, required: ["id", "type", "from", "to", "sendAsset", "sendAmount", "destAsset", "destMin", "path"], properties: { id, type: { const: "pathPaymentStrictSend" }, from: id, to: id, sendAsset: id, sendAmount: positiveAmount, destAsset: id, destMin: positiveAmount, path: { type: "array", maxItems: 5, items: id } } },
         { type: "object", additionalProperties: false, required: ["id", "type", "account"], properties: { id, type: { const: "setIssuerFlags" }, account: id, authRequired: { type: "boolean" }, clawbackEnabled: { type: "boolean" } } },
@@ -78,7 +78,8 @@ export const scenarioSchemaV1 = {
         { type: "object", additionalProperties: false, required: ["type", "account", "asset", "authorized"], properties: { type: { const: "trustlineAuthorized" }, account: id, asset: id, authorized: { type: "boolean" } } },
         { type: "object", additionalProperties: false, required: ["type", "account"], properties: { type: { enum: ["accountExists", "accountMissing"] }, account: id } },
         { type: "object", additionalProperties: false, required: ["type", "account", "asset", "amount", "step"], properties: { type: { const: "feeAwareNativeBalanceDelta" }, account: id, asset: id, amount: signedAmount, step: id } },
-        { type: "object", additionalProperties: false, required: ["type", "account", "step", "baseReserveStroops", "subentryCount"], properties: { type: { const: "minimumReserveAtStep" }, account: id, step: id, baseReserveStroops: { type: "string", pattern: "^[1-9][0-9]{0,8}$" }, subentryCount: { type: "integer", minimum: 0, maximum: 1000000 } } },
+        { type: "object", additionalProperties: false, required: ["type", "step", "amount", "price"], properties: { type: { const: "offerMatches" }, step: id, amount: positiveAmount, price: positiveAmount } },
+        { type: "object", additionalProperties: false, required: ["type", "account", "count"], properties: { type: { const: "offerCountEquals" }, account: id, sellingAsset: id, buyingAsset: id, count: { type: "integer", minimum: 0, maximum: 100 } } },
       ] },
     },
   },
@@ -144,6 +145,7 @@ function validateAmounts(scenario: ScenarioDefinition): void {
   for (const assertion of scenario.assertions) {
     if ("amount" in assertion) values.push([`assertion ${assertion.type} amount`, assertion.amount]);
     if (assertion.type === "trustlineLimitEquals") values.push([`assertion trustlineLimitEquals limit`, assertion.limit]);
+    if (assertion.type === "offerMatches") values.push([`assertion offerMatches amount`, assertion.amount], [`assertion offerMatches price`, assertion.price]);
   }
   for (const [label, value] of values) {
     const absolute = value.startsWith("-") ? value.slice(1) : value;
@@ -188,6 +190,7 @@ function validateReferences(scenario: ScenarioDefinition): void {
       if (!assets.has(step.sellingAsset)) issues.push(`step ${step.id} references unknown selling asset ${step.sellingAsset}`);
       if (!assets.has(step.buyingAsset)) issues.push(`step ${step.id} references unknown buying asset ${step.buyingAsset}`);
       if (step.sellingAsset === step.buyingAsset) issues.push(`step ${step.id} must sell and buy different assets`);
+      if (step.replaceOfferStep !== undefined) validateOfferReplacement(step, scenario.steps, steps, issues);
     } else if (step.type === "setIssuerFlags") {
       if (!accounts.has(step.account)) issues.push(`step ${step.id} references unknown account ${step.account}`);
       if (step.authRequired === undefined && step.clawbackEnabled === undefined) issues.push(`step ${step.id} must set at least one issuer flag`);
@@ -263,6 +266,41 @@ function validateAssertionReferences(assertion: ScenarioAssertion, accounts: Set
   }
   if (assertion.type === "feeAwareNativeBalanceDelta" && assets.has(assertion.asset) && scenario.assets.find((asset) => asset.id === assertion.asset)?.type !== "native") {
     issues.push("assertion feeAwareNativeBalanceDelta must target the native XLM asset");
+  }
+  if (assertion.type === "offerMatches" && steps.has(assertion.step) && scenario.steps.find((step) => step.id === assertion.step)?.type !== "manageSellOffer") {
+    issues.push("assertion offerMatches must target a manageSellOffer step");
+  }
+  if (assertion.type === "offerCountEquals") {
+    if (assertion.sellingAsset !== undefined && !assets.has(assertion.sellingAsset)) issues.push(`assertion offerCountEquals references unknown selling asset ${assertion.sellingAsset}`);
+    if (assertion.buyingAsset !== undefined && !assets.has(assertion.buyingAsset)) issues.push(`assertion offerCountEquals references unknown buying asset ${assertion.buyingAsset}`);
+    if ((assertion.sellingAsset === undefined) !== (assertion.buyingAsset === undefined)) issues.push("assertion offerCountEquals must declare both sellingAsset and buyingAsset or neither");
+    if (assertion.sellingAsset !== undefined && assertion.buyingAsset !== undefined && assertion.sellingAsset === assertion.buyingAsset) issues.push("assertion offerCountEquals must filter by different selling and buying assets");
+  }
+}
+
+/**
+ * Offer replacement semantics: a manageSellOffer step may name an earlier
+ * manageSellOffer step whose resting offer it replaces. The referenced step
+ * must exist, be a manageSellOffer step, run strictly earlier in document
+ * order (execution order), and use the same account and the same selling and
+ * buying assets, so replacement always reuses one offer ID on one order-book
+ * pair rather than creating a duplicate resting offer.
+ */
+function validateOfferReplacement(step: Extract<ScenarioStep, { type: "manageSellOffer" }>, definitions: readonly ScenarioStep[], knownStepIds: Set<string>, issues: string[]): void {
+  const sourceId = step.replaceOfferStep!;
+  if (!knownStepIds.has(sourceId)) {
+    issues.push(`step ${step.id} references unknown replacement source step ${sourceId}`);
+    return;
+  }
+  const source = definitions.find((candidate) => candidate.id === sourceId);
+  if (!source || source.type !== "manageSellOffer") {
+    issues.push(`step ${step.id} replaceOfferStep must reference a manageSellOffer step`);
+    return;
+  }
+  if (source.account !== step.account) issues.push(`step ${step.id} replaceOfferStep must reference a step on the same account`);
+  if (source.sellingAsset !== step.sellingAsset || source.buyingAsset !== step.buyingAsset) issues.push(`step ${step.id} replaceOfferStep must reference a step with the same selling and buying assets`);
+  if (definitions.findIndex((candidate) => candidate.id === sourceId) >= definitions.findIndex((candidate) => candidate.id === step.id)) {
+    issues.push(`step ${step.id} replaceOfferStep must reference an earlier manageSellOffer step`);
   }
 }
 

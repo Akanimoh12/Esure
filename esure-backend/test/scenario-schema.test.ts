@@ -362,6 +362,62 @@ assertions:
     ]));
   });
 
+  describe("offer replacement coverage", () => {
+    it("accepts a create-then-replace offer definition with offer-state assertions", () => {
+      const prepared = prepareScenario(offerReplacementDefinition());
+      expect(prepared.steps.filter((step) => step.type === "manageSellOffer")).toHaveLength(2);
+      const replacement = prepared.steps.find((step) => step.type === "manageSellOffer" && step.id === "replace-offer");
+      expect(replacement).toMatchObject({ replaceOfferStep: "place-offer", amount: "40", price: "2.5" });
+      expect(prepared.assertions).toEqual(expect.arrayContaining([
+        { type: "offerMatches", step: "replace-offer", amount: "40", price: "2.5" },
+        { type: "offerCountEquals", account: "maker", sellingAsset: "eur", buyingAsset: "xlm", count: 1 },
+      ]));
+      expect(deriveCategories(prepared)).toContain("offer");
+    });
+
+    it("loads the bundled offer replacement fixture with replacement and duplicate-exclusion assertions", () => {
+      const scenario = createScenarioRegistry().find("offer-replacement");
+      expect(scenario).toBeDefined();
+      const replacement = scenario!.steps.find((step) => step.id === "replace-eur-for-xlm-offer");
+      expect(replacement).toMatchObject({
+        type: "manageSellOffer",
+        account: "maker",
+        sellingAsset: "eur",
+        buyingAsset: "xlm",
+        amount: "40",
+        price: "2.5",
+        replaceOfferStep: "place-eur-for-xlm-offer",
+      });
+      expect(scenario!.assertions).toEqual(expect.arrayContaining([
+        { type: "offerMatches", step: "replace-eur-for-xlm-offer", amount: "40", price: "2.5" },
+        { type: "offerCountEquals", account: "maker", sellingAsset: "eur", buyingAsset: "xlm", count: 1 },
+        { type: "balanceEquals", account: "maker", asset: "eur", amount: "60" },
+      ]));
+    });
+
+    it.each([
+      ["replacement source that is not an offer step", (value: ScenarioDefinition) => { const step = value.steps.find((s) => s.id === "replace-offer"); if (step?.type === "manageSellOffer") step.replaceOfferStep = "pay-maker"; }, "must reference a manageSellOffer step"],
+      ["replacement source referenced by id that does not exist", (value: ScenarioDefinition) => { const step = value.steps.find((s) => s.id === "replace-offer"); if (step?.type === "manageSellOffer") step.replaceOfferStep = "ghost-step"; }, "references unknown replacement source step"],
+      ["replacement source on a different account", (value: ScenarioDefinition) => { const step = value.steps.find((s) => s.id === "replace-offer"); if (step?.type === "manageSellOffer") step.account = "issuer"; }, "must reference a step on the same account"],
+      ["replacement source with a different asset pair", (value: ScenarioDefinition) => { const step = value.steps.find((s) => s.id === "replace-offer"); if (step?.type === "manageSellOffer") { step.sellingAsset = "xlm"; step.buyingAsset = "eur"; } }, "must reference a step with the same selling and buying assets"],
+      ["replacement source that runs later in document order", (value: ScenarioDefinition) => { const step = value.steps.find((s) => s.id === "replace-offer"); if (step?.type === "manageSellOffer") step.replaceOfferStep = "replace-offer"; }, "must reference an earlier manageSellOffer step"],
+      ["offerMatches assertion against a payment step", (value: ScenarioDefinition) => { value.assertions[0] = { type: "offerMatches", step: "pay-maker", amount: "40", price: "2.5" }; }, "must target a manageSellOffer step"],
+      ["offerMatches amount beyond the stroop limit", (value: ScenarioDefinition) => { const assertion = value.assertions.find((a) => a.type === "offerMatches"); if (assertion?.type === "offerMatches") assertion.amount = "999999999999"; }, "exceeds Stellar's signed 64-bit amount limit"],
+      ["offerCountEquals with only a selling asset filter", (value: ScenarioDefinition) => { const assertion = value.assertions.find((a) => a.type === "offerCountEquals"); if (assertion?.type === "offerCountEquals") delete assertion.buyingAsset; }, "must declare both sellingAsset and buyingAsset or neither"],
+      ["offerCountEquals with an unknown selling asset filter", (value: ScenarioDefinition) => { const assertion = value.assertions.find((a) => a.type === "offerCountEquals"); if (assertion?.type === "offerCountEquals") assertion.sellingAsset = "ghost-asset"; }, "references unknown selling asset"],
+    ] as const)("rejects %s", (_label, mutate, expectedMessage) => {
+      const value = structuredClone(offerReplacementDefinition());
+      mutate(value);
+      try {
+        prepareScenario(value);
+        throw new Error("Expected the mutated offer replacement scenario to be rejected");
+      } catch (error) {
+        if (!(error instanceof ScenarioValidationError)) throw error;
+        expect(error.issues.some((issue) => issue.includes(expectedMessage))).toBe(true);
+      }
+    });
+  });
+
   it("rejects unresolved or endpoint assets in path payment paths", () => {
     const scenario = createScenarioRegistry().find("path-payment")!;
     const { contentHash: _invalidHash, ...invalidReference } = structuredClone(scenario);
@@ -381,3 +437,35 @@ assertions:
     }
   });
 });
+
+/** Schema-level offer replacement definition mirroring the bundled fixture. */
+function offerReplacementDefinition(): ScenarioDefinition {
+  return {
+    schemaVersion: 1,
+    id: "offer-replacement-inline",
+    version: 1,
+    name: "Offer replacement",
+    description: "Creates a resting offer and replaces it through the same account and offer ID.",
+    network: "testnet",
+    accounts: [
+      { id: "issuer", generate: true, fund: true },
+      { id: "maker", generate: true, fund: true },
+    ],
+    assets: [
+      { id: "xlm", type: "native" },
+      { id: "eur", type: "issued", code: "EUR", issuer: "issuer" },
+    ],
+    steps: [
+      { id: "trust-eur", type: "changeTrust", account: "maker", asset: "eur", limit: "1000" },
+      { id: "pay-maker", type: "payment", from: "issuer", to: "maker", asset: "eur", amount: "100" },
+      { id: "place-offer", type: "manageSellOffer", account: "maker", sellingAsset: "eur", buyingAsset: "xlm", amount: "100", price: "1" },
+      { id: "replace-offer", type: "manageSellOffer", account: "maker", sellingAsset: "eur", buyingAsset: "xlm", amount: "40", price: "2.5", replaceOfferStep: "place-offer" },
+    ],
+    assertions: [
+      { type: "offerMatches", step: "replace-offer", amount: "40", price: "2.5" },
+      { type: "offerCountEquals", account: "maker", sellingAsset: "eur", buyingAsset: "xlm", count: 1 },
+      { type: "balanceEquals", account: "maker", asset: "eur", amount: "60" },
+      { type: "stepSucceeded", step: "place-offer" },
+    ],
+  };
+}
