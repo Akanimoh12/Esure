@@ -193,6 +193,7 @@ function sanitizeRunReport(run: RunReport): RunReport {
       expected: sanitizeAssertionValue(assertion.expected),
       actual: sanitizeAssertionValue(assertion.actual),
       message: redactAccountMaterial(assertion.message),
+      ...(assertion.subject && { subject: assertion.subject }),
     })),
     ...(run.error && {
       error: {

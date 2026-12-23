@@ -1,12 +1,15 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter, usePathname, useSearchParams } from "next/navigation";
-import { ApiError, getRun, listScenarios, startRun, type RunReport, type ScenarioSummary } from "@/lib/api";
+import { ApiError, compareAssertionEvidence, deterministicJsonString, findMatchingAssertion, getRun, getScenario, listScenarios, startRun, type AssertionResult, type JsonValue, type RunReport, type ScenarioPreview, type ScenarioPreviewEntry, type ScenarioSummary } from "@/lib/api";
 
 const terminalStatuses = new Set(["passed", "failed"]);
+const scenarioPreviewItemLimit = 20;
 
 export type ScenarioFilter = "all" | "xlm" | "issued-asset" | "expected-failure";
+
+const CATALOGUE_FILTER_PARAMS = ["filter", "category", "scenarioFilter"] as const;
 
 export const FILTER_OPTIONS: { key: ScenarioFilter; label: string }[] = [
   { key: "all", label: "All" },
@@ -24,11 +27,28 @@ export function filterScenario(scenario: ScenarioSummary, filter: ScenarioFilter
   return true;
 }
 
+export function getCatalogueFilterFromParams(params: URLSearchParams): ScenarioFilter {
+  for (const key of CATALOGUE_FILTER_PARAMS) {
+    const value = params.get(key);
+    if (value && FILTER_OPTIONS.some((option) => option.key === value)) {
+      return value as ScenarioFilter;
+    }
+  }
+  return "all";
+}
+
 export function Dashboard() {
+  const router = useRouter();
+  const pathname = usePathname();
+  const searchParams = useSearchParams();
   const [scenarios, setScenarios] = useState<ScenarioSummary[]>([]);
-  const [filter, setFilter] = useState<ScenarioFilter>("all");
+  const [filter, setFilter] = useState<ScenarioFilter>(() => getCatalogueFilterFromParams(searchParams ?? new URLSearchParams()));
   const [selectedId, setSelectedId] = useState<string>("");
   const [run, setRun] = useState<RunReport | null>(null);
+  const previousRunRef = useRef<RunReport | null>(null);
+  const [scenarioPreview, setScenarioPreview] = useState<ScenarioPreview | null>(null);
+  const [scenarioPreviewLoading, setScenarioPreviewLoading] = useState(false);
+  const [scenarioPreviewError, setScenarioPreviewError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -36,13 +56,23 @@ export function Dashboard() {
   const [pollingError, setPollingError] = useState<string | null>(null);
   const [consecutiveFailures, setConsecutiveFailures] = useState(0);
 
-  const router = useRouter();
-  const pathname = usePathname();
-  const searchParams = useSearchParams();
   const runIdParam = searchParams?.get("runId");
 
   const [restoringRun, setRestoringRun] = useState(false);
   const [restorationError, setRestorationError] = useState<string | null>(null);
+
+  const updateRun = useCallback((next: RunReport | null) => {
+    setRun((current) => {
+      if (next === null) {
+        previousRunRef.current = null;
+      } else if (current && current.id === next.id) {
+        previousRunRef.current = current;
+      } else if (current) {
+        previousRunRef.current = null;
+      }
+      return next;
+    });
+  }, []);
 
   useEffect(() => {
     if (!runIdParam || run) return;
@@ -55,7 +85,7 @@ export function Dashboard() {
     getRun(runIdParam, controller.signal)
       .then((restored) => {
         if (!active) return;
-        setRun(restored);
+        updateRun(restored);
         setSelectedId(restored.scenarioId);
       })
       .catch((reason: unknown) => {
@@ -71,12 +101,27 @@ export function Dashboard() {
       active = false;
       controller.abort();
     };
-  }, [runIdParam, run]);
+  }, [runIdParam, run, updateRun]);
 
   function clearRestoration() {
     setRestorationError(null);
     const newParams = new URLSearchParams(searchParams?.toString() ?? "");
     newParams.delete("runId");
+    router.replace(pathname + (newParams.toString() ? "?" + newParams.toString() : ""), { scroll: false });
+  }
+
+  function clearCatalogueFilter() {
+    setFilter("all");
+    const newParams = new URLSearchParams(searchParams?.toString() ?? "");
+    for (const key of CATALOGUE_FILTER_PARAMS) newParams.delete(key);
+    router.replace(pathname + (newParams.toString() ? "?" + newParams.toString() : ""), { scroll: false });
+  }
+
+  function selectCatalogueFilter(next: ScenarioFilter) {
+    setFilter(next);
+    const newParams = new URLSearchParams(searchParams?.toString() ?? "");
+    for (const key of CATALOGUE_FILTER_PARAMS) newParams.delete(key);
+    if (next !== "all") newParams.set("category", next);
     router.replace(pathname + (newParams.toString() ? "?" + newParams.toString() : ""), { scroll: false });
   }
 
@@ -126,6 +171,39 @@ export function Dashboard() {
   }, [filteredScenarios, selectedId]);
 
   useEffect(() => {
+    if (!selectedId) {
+      setScenarioPreview(null);
+      setScenarioPreviewLoading(false);
+      setScenarioPreviewError(null);
+      return;
+    }
+
+    let active = true;
+    const controller = new AbortController();
+    setScenarioPreview(null);
+    setScenarioPreviewLoading(true);
+    setScenarioPreviewError(null);
+
+    getScenario(selectedId, controller.signal)
+      .then((preview) => {
+        if (active) setScenarioPreview(preview);
+      })
+      .catch((reason: unknown) => {
+        if (!active) return;
+        if (reason instanceof DOMException && reason.name === "AbortError") return;
+        setScenarioPreviewError(readError(reason));
+      })
+      .finally(() => {
+        if (active) setScenarioPreviewLoading(false);
+      });
+
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [selectedId]);
+
+  useEffect(() => {
     if (!run || terminalStatuses.has(run.status)) return;
     if (consecutiveFailures >= 5) return; // Exhausted retries
 
@@ -138,7 +216,7 @@ export function Dashboard() {
       try {
         const updatedRun = await getRun(run!.id, controller.signal);
         if (!active) return;
-        setRun(updatedRun);
+        updateRun(updatedRun);
         setConsecutiveFailures(0);
         setPollingError(null);
       } catch (reason: unknown) {
@@ -146,7 +224,7 @@ export function Dashboard() {
         if (reason instanceof DOMException && reason.name === "AbortError") return;
 
         if (reason instanceof ApiError && reason.code === "RUN_NOT_FOUND") {
-          setRun(null);
+          updateRun(null);
           clearRestoration(); // Clear from URL as well
           setError("The requested run could not be found. It may have expired.");
           return;
@@ -165,7 +243,7 @@ export function Dashboard() {
       controller.abort();
       if (timerId !== null) window.clearTimeout(timerId);
     };
-  }, [run, consecutiveFailures]);
+  }, [run, consecutiveFailures, updateRun]);
 
   const selected = useMemo(() => scenarios.find((scenario) => scenario.id === selectedId), [scenarios, selectedId]);
 
@@ -173,10 +251,10 @@ export function Dashboard() {
     if (!selectedId) return;
     setStarting(true);
     setError(null);
-    setRun(null);
+    updateRun(null);
     try {
       const newRun = await startRun(selectedId);
-      setRun(newRun);
+      updateRun(newRun);
       const newParams = new URLSearchParams(searchParams?.toString() ?? "");
       newParams.set("runId", newRun.id);
       router.replace(pathname + "?" + newParams.toString(), { scroll: false });
@@ -236,7 +314,7 @@ export function Dashboard() {
               aria-selected={filter === option.key}
               aria-controls="scenario-grid"
               className={`filter-pill ${filter === option.key ? "active" : ""}`}
-              onClick={() => setFilter(option.key)}
+              onClick={() => selectCatalogueFilter(option.key)}
             >
               {option.label}
             </button>
@@ -269,9 +347,26 @@ export function Dashboard() {
               <button type="button" className="run-button run-button--secondary" style={{ marginTop: '16px', minWidth: 'auto', padding: '10px 16px' }} onClick={loadScenarios}>Retry</button>
             </div>
           ) : filteredScenarios.length === 0 ? (
-            <div className="empty-scenarios" role="status" aria-live="polite">
-              <strong>No scenarios found</strong>
-              <p>No scenarios match the selected filter (&quot;{FILTER_OPTIONS.find((o) => o.key === filter)?.label}&quot;).</p>
+            <div
+              className="empty-scenarios"
+              role="status"
+              aria-live="polite"
+              aria-label="No matching Testnet scenarios"
+              aria-describedby="empty-scenarios-context"
+            >
+              <strong id="empty-scenarios-title">No scenarios found</strong>
+              <p id="empty-scenarios-context">
+                No Testnet scenarios match &quot;{FILTER_OPTIONS.find((o) => o.key === filter)?.label ?? "All"}&quot;.
+                Clear the filter to show all available scenarios.
+              </p>
+              <button
+                type="button"
+                className="run-button run-button--secondary empty-scenarios-clear"
+                aria-label={`Clear scenario filter: ${FILTER_OPTIONS.find((o) => o.key === filter)?.label ?? "All"}`}
+                onClick={clearCatalogueFilter}
+              >
+                Clear filter
+              </button>
             </div>
           ) : (
             filteredScenarios.map((scenario, index) => (
@@ -297,6 +392,24 @@ export function Dashboard() {
             {starting ? "Starting…" : run && !terminalStatuses.has(run.status) ? "Running…" : "Run on Testnet"}<PlayIcon />
           </button>
         </div>
+        <section className="scenario-preview" aria-labelledby="scenario-preview-heading" aria-busy={scenarioPreviewLoading}>
+          <div className="scenario-preview-heading">
+            <div><p className="eyebrow">READ-ONLY / TESTNET</p><h3 id="scenario-preview-heading">Scenario preview</h3></div>
+            {scenarioPreview && <span className="scenario-preview-version">V{scenarioPreview.version}</span>}
+          </div>
+          {!selected ? (
+            <p className="scenario-preview-state">Choose a scenario to inspect its operations and assertions.</p>
+          ) : scenarioPreviewLoading ? (
+            <p className="scenario-preview-state" role="status">Loading scenario definition…</p>
+          ) : scenarioPreviewError ? (
+            <p className="scenario-preview-state" role="alert">Couldn&apos;t load scenario details: {scenarioPreviewError}</p>
+          ) : scenarioPreview ? (
+            <div className="scenario-preview-lists">
+              <ScenarioPreviewList title="Operations" entries={scenarioPreview.steps} />
+              <ScenarioPreviewList title="Assertions" entries={scenarioPreview.assertions} />
+            </div>
+          ) : null}
+        </section>
       </section>
 
       <section className="results shell">
@@ -323,7 +436,7 @@ export function Dashboard() {
             <EmptyReport />
           )
         ) : (
-          <RunView run={run} />
+          <RunView run={run} previousRun={previousRunRef.current} />
         )}
       </section>
 
@@ -332,7 +445,44 @@ export function Dashboard() {
   );
 }
 
-function RunView({ run }: { run: RunReport }) {
+function ScenarioPreviewList({ title, entries }: { title: string; entries: ScenarioPreviewEntry[] }) {
+  const visibleEntries = entries.slice(0, scenarioPreviewItemLimit);
+
+  return (
+    <details className="scenario-preview-list">
+      <summary>{title}<span>{entries.length}</span></summary>
+      {visibleEntries.length === 0 ? (
+        <p className="scenario-preview-empty">No {title.toLowerCase()} defined.</p>
+      ) : (
+        <ol>
+          {visibleEntries.map((entry, index) => (
+            <li key={`${entry.id ?? entry.type}-${index}`}>
+              <strong>{humanize(entry.id ?? entry.type)}</strong>
+              {entry.id && <span className="scenario-preview-type">{humanize(entry.type)}</span>}
+              <dl>
+                {Object.entries(entry)
+                  .filter(([key, value]) => key !== "id" && key !== "type" && value !== undefined)
+                  .map(([key, value]) => (
+                    <div key={key}>
+                      <dt>{humanize(key)}</dt>
+                      <dd><code>{Array.isArray(value) ? value.join(" → ") : value}</code></dd>
+                    </div>
+                  ))}
+              </dl>
+            </li>
+          ))}
+        </ol>
+      )}
+      {entries.length > scenarioPreviewItemLimit && (
+        <p className="scenario-preview-limit" role="status">
+          Showing the first {scenarioPreviewItemLimit} of {entries.length} {title.toLowerCase()}.
+        </p>
+      )}
+    </details>
+  );
+}
+
+export function RunView({ run, previousRun }: { run: RunReport; previousRun?: RunReport | null }) {
   const pending = !terminalStatuses.has(run.status);
   const createdLabel = formatLocaleDateTime(run.createdAt);
   const completedLabel = run.completedAt ? formatLocaleDateTime(run.completedAt) : null;
@@ -356,9 +506,32 @@ function RunView({ run }: { run: RunReport }) {
             {step.ledger && <code className="ledger">L#{step.ledger}</code>}
           </div>
         ))}
-        {run.assertions.map((assertion, index) => (
-          <div className="assertion" key={`${assertion.type}-${index}`}><span className={`step-dot ${assertion.status}`}><CheckIcon /></span><div><span className="label">ASSERTION / {assertion.type}</span><strong>{assertion.message}</strong></div></div>
-        ))}
+        {run.assertions.map((assertion, index) => {
+          const previous = findPreviousAssertion(previousRun, run, assertion, index);
+          const comparison = compareAssertionEvidence(previous, assertion);
+          return (
+            <div className="assertion" key={`${assertion.type}-${index}`}>
+              <span className={`step-dot ${assertion.status}`}><CheckIcon /></span>
+              <div>
+                <span className="label">ASSERTION / {assertion.type}</span>
+                <strong>{assertion.message}</strong>
+                <span className={`assertion-status ${comparison.statusChanged ? "assertion-status-change" : ""}`}>
+                  Status: {assertion.status}{comparison.statusChanged && previous ? ` (changed from ${previous.status})` : ""}
+                </span>
+                <dl className="assertion-evidence">
+                  <div className={comparison.expectedChanged ? "assertion-evidence-changed" : ""}>
+                    <dt>Expected</dt>
+                    <dd><code>{formatEvidence(assertion.expected)}</code></dd>
+                  </div>
+                  <div className={comparison.actualChanged ? "assertion-evidence-changed" : ""}>
+                    <dt>Actual</dt>
+                    <dd><code>{formatEvidence(assertion.actual)}</code></dd>
+                  </div>
+                </dl>
+              </div>
+            </div>
+          );
+        })}
         {run.error && <div className="run-error"><WarningIcon /><div><strong>{run.error.code}</strong><span>{run.error.message}</span></div></div>}
       </div>
       <aside className="summary-card">
@@ -420,8 +593,21 @@ function readError(reason: unknown): string {
   return "An unexpected error occurred.";
 }
 
-function humanize(value: string): string { return value.split("-").map(titleCase).join(" "); }
+function humanize(value: string): string { return value.replace(/([a-z0-9])([A-Z])/g, "$1-$2").split("-").map(titleCase).join(" "); }
 function titleCase(value: string): string { return value.charAt(0).toUpperCase() + value.slice(1); }
+
+function findPreviousAssertion(
+  previousRun: RunReport | null | undefined,
+  currentRun: RunReport,
+  assertion: AssertionResult,
+  index: number,
+): AssertionResult | undefined {
+  return findMatchingAssertion(previousRun?.assertions, assertion, index, currentRun.assertions);
+}
+
+export function formatEvidence(value: JsonValue): string {
+  return deterministicJsonString(value);
+}
 
 function formatLocaleDateTime(iso: string): string {
   try {

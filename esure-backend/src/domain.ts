@@ -72,6 +72,11 @@ export interface AssertionResult {
   expected: AssertionValue;
   actual: AssertionValue;
   message: string;
+  subject?: {
+    account?: string;
+    asset?: string;
+    step?: string;
+  };
 }
 
 export type RunErrorCategory = "stellar" | "network" | "timeout" | "capacity" | "validation" | "internal";

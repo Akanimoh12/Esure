@@ -6,6 +6,19 @@ export interface ScenarioSummary {
   contentHash: string;
 }
 
+export interface ScenarioPreviewEntry {
+  id?: string;
+  type: string;
+  [key: string]: string | string[] | undefined;
+}
+
+export interface ScenarioPreview {
+  id: string;
+  version: number;
+  steps: ScenarioPreviewEntry[];
+  assertions: ScenarioPreviewEntry[];
+}
+
 export type RunStatus = "requested" | "validating" | "running" | "passed" | "failed";
 
 export interface StepResult {
@@ -25,6 +38,14 @@ export interface AssertionResult {
   expected: JsonValue;
   actual: JsonValue;
   message: string;
+  subject?: {
+    account?: string;
+    asset?: string;
+    step?: string;
+  };
+  account?: string;
+  asset?: string;
+  step?: string;
 }
 
 export interface RunReport {
@@ -58,6 +79,80 @@ export interface RunReport {
 
 export type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
 
+export interface AssertionComparison {
+  statusChanged: boolean;
+  expectedChanged: boolean;
+  actualChanged: boolean;
+  changed: boolean;
+}
+
+export function deterministicJsonString(value: JsonValue): string {
+  if (value === null) return "null";
+  if (typeof value === "string") return JSON.stringify(value);
+  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  if (Array.isArray(value)) return `[${value.map(deterministicJsonString).join(",")}]`;
+  return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${deterministicJsonString(value[key]!)}`).join(",")}}`;
+}
+
+export function jsonValuesEqual(left: JsonValue, right: JsonValue): boolean {
+  return deterministicJsonString(left) === deterministicJsonString(right);
+}
+
+export function compareAssertionEvidence(
+  previous: AssertionResult | undefined,
+  current: AssertionResult,
+): AssertionComparison {
+  if (!previous) {
+    return { statusChanged: false, expectedChanged: false, actualChanged: false, changed: false };
+  }
+  const statusChanged = previous.status !== current.status;
+  const expectedChanged = !jsonValuesEqual(previous.expected, current.expected);
+  const actualChanged = !jsonValuesEqual(previous.actual, current.actual);
+  return { statusChanged, expectedChanged, actualChanged, changed: statusChanged || expectedChanged || actualChanged };
+}
+
+const validatedSubjectRef = /^[a-z][a-z0-9-]{0,63}$/;
+
+export function assertionSubjectKey(assertion: AssertionResult): string | undefined {
+  const subject = assertion.subject;
+  const refs = {
+    account: assertion.account ?? subject?.account,
+    asset: assertion.asset ?? subject?.asset,
+    step: assertion.step ?? subject?.step,
+  };
+  const parts = (["account", "asset", "step"] as const)
+    .filter((key) => {
+      const value = refs[key];
+      return typeof value === "string" && validatedSubjectRef.test(value);
+    })
+    .map((key) => `${key}=${refs[key]}`);
+  return parts.length ? parts.join("|") : undefined;
+}
+
+export function findMatchingAssertion(
+  previousAssertions: AssertionResult[] | undefined,
+  currentAssertion: AssertionResult,
+  currentIndex: number,
+  currentAssertions?: AssertionResult[],
+): AssertionResult | undefined {
+  if (!previousAssertions) return undefined;
+
+  const key = assertionSubjectKey(currentAssertion);
+  if (key) {
+    return previousAssertions.find((candidate) =>
+      candidate.type === currentAssertion.type && assertionSubjectKey(candidate) === key
+    );
+  }
+
+  const currentOccurrenceSource = currentAssertions ?? previousAssertions;
+  const occurrence = currentOccurrenceSource
+    .slice(0, currentIndex)
+    .filter((candidate) => candidate.type === currentAssertion.type)
+    .length;
+  return previousAssertions
+    .filter((candidate) => candidate.type === currentAssertion.type)[occurrence];
+}
+
 interface ApiErrorBody {
   error?: { code?: string; message?: string };
 }
@@ -75,6 +170,10 @@ export class ApiError extends Error {
 export async function listScenarios(signal?: AbortSignal): Promise<ScenarioSummary[]> {
   const data = await request<{ items: ScenarioSummary[] }>("/api/backend/api/v1/scenarios", { signal });
   return data.items;
+}
+
+export function getScenario(scenarioId: string, signal?: AbortSignal): Promise<ScenarioPreview> {
+  return request<ScenarioPreview>(`/api/backend/api/v1/scenarios/${encodeURIComponent(scenarioId)}`, { signal });
 }
 
 export function startRun(scenarioId: string): Promise<RunReport> {

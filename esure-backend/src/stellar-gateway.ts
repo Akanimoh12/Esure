@@ -161,7 +161,7 @@ export class StellarTestnetGateway implements LedgerGateway {
     for (const definition of scenario.assertions) {
       try {
         const result = await this.evaluateAssertion(definition, accounts, assets, outcomes, initialBalances, options);
-        recordAssertion(assertions, result, options);
+        recordAssertion(assertions, withAssertionSubject(result, definition), options);
       } catch (error) {
         throw normalizeStellarError(error, `assert-${definition.type}`);
       }
@@ -431,6 +431,12 @@ async function executeBounded<T>(stepId: string, options: LedgerExecutionOptions
 
 function recordStep(steps: StepResult[], result: StepResult, options: LedgerExecutionOptions): void { steps.push(result); options.onStep?.(structuredClone(result)); }
 function recordAssertion(assertions: AssertionResult[], result: AssertionResult, options: LedgerExecutionOptions): void { assertions.push(result); options.onAssertion?.(structuredClone(result)); }
+function withAssertionSubject(result: AssertionResult, definition: ScenarioAssertion): AssertionResult {
+  if ("account" in definition && "asset" in definition) return { ...result, subject: { account: definition.account, asset: definition.asset } };
+  if ("account" in definition) return { ...result, subject: { account: definition.account } };
+  if ("step" in definition) return { ...result, subject: { step: definition.step } };
+  return result;
+}
 function basicStep(id: string, type: string, message: string): StepResult { return { id, type, status: "passed", message }; }
 function transactionStep(id: string, type: string, response: Horizon.HorizonApi.SubmitTransactionResponse): StepResult { return { id, type, status: "passed", transactionHash: response.hash, ledger: response.ledger, message: "Transaction confirmed on Stellar Testnet." }; }
 
