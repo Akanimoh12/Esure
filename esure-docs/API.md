@@ -148,9 +148,10 @@ request.
 
 ### Capacity
 
-If the store already holds 1000 entries, a new key returns
-`503 IDEMPOTENCY_CAPACITY`. Retry after existing entries expire (24 hours) or
-use a key that is already stored.
+The process-local store defaults to 1000 entries and can be configured from
+1 to 100000 with `IDEMPOTENCY_MAX_ENTRIES`. If it is full, a new key returns
+`503 IDEMPOTENCY_CAPACITY`. Retry after existing entries expire or use a key
+that is already stored.
 
 ### Process restart
 
@@ -160,13 +161,14 @@ deduplicated against the pre-restart run.
 
 ### Expired reports
 
-Default in-memory run report retention is 1 hour (`RUN_RETENTION_MS`), while
-idempotency entries last 24 hours. A replay within the idempotency window but
-after the report has expired returns the existing run metadata, but the report
-may no longer be retrievable: `GET /api/v1/runs/{runId}/report` returns `404`
-when the run is unknown and `409` when the run is not complete. Clients that
-need the report should download it promptly after completion rather than rely
-on replay.
+Idempotency entries default to 24 hours and can be configured from 1 minute to
+7 days with `IDEMPOTENCY_RETENTION_MS`. This window is independent of run report
+retention (`RUN_RETENTION_MS`), which defaults to 1 hour and is bounded to at
+most 24 hours. A replay within the idempotency window but after the report has
+expired returns the existing run metadata, but the report may no longer be
+retrievable: `GET /api/v1/runs/{runId}/report` returns `404` when the run is
+unknown and `409` when the run is not complete. Clients that need the report
+should download it promptly after completion rather than rely on replay.
 
 ### Multi-instance deployments
 

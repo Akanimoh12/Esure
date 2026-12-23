@@ -131,6 +131,29 @@ import { embeddedPostgresAvailable, startEmbeddedPostgres, type EmbeddedPostgres
     }
   }, 30_000);
 
+  it("rejects malformed run IDs before PostgreSQL lookups", async () => {
+    const app = buildApp({
+      config: databaseConfig(context.databaseUrl),
+      ledger: { execute: async () => ({ steps: [], assertions: [] }) },
+    });
+    try {
+      await app.ready();
+      for (const url of [
+        "/api/v1/runs/not-a-uuid",
+        "/api/v1/runs/not-a-uuid/report",
+      ]) {
+        const response = await app.inject({ method: "GET", url });
+        expect(response.statusCode).toBe(400);
+        expect(response.json().error).toMatchObject({
+          code: "INVALID_REQUEST",
+          message: "The request did not match the API schema.",
+        });
+      }
+    } finally {
+      await app.close();
+    }
+  }, 30_000);
+
   it("applies and reverses the run history migration", async () => {
     const down = await readFile(resolve("migrations/003_persistent_run_history.down.sql"), "utf8");
     await database.query(down);
