@@ -465,70 +465,26 @@ All numeric amounts (balances, transaction values, fees) are represented as deci
 
 Decimal strings follow Stellar's stroop representation (at most 7 fractional digits).
 
-### Format compatibility policy
+## Adding Stellar Error Interpretations
 
-Report payloads preserve additive backward compatibility across `schemaVersion: 1`: required fields (`scenarioId`, `scenarioVersion`, `status`, `steps`, `assertions`, `summary`) remain stable, while optional fields (`error`, `transactionHash`, `ledger`) may be omitted when not applicable. See [CI_INTEGRATION.md](./CI_INTEGRATION.md#report-and-comparison-format-compatibility) for comparison artifact versioning and sanitized examples.
+Esure maps low-level Stellar Horizon and XDR transaction/operation result codes to developer-friendly explanations in `esure-backend/src/stellar-error-interpreter.ts`. When adding support for a new protocol error code, follow this repeatable workflow:
 
-## Stellar result code reference
+### 1. Authoritative Code Lookup
+- Look up the exact canonical result code name (for example `tx_bad_seq`, `op_underfunded`, or `op_no_trust`) in the [Stellar Horizon Transaction Result Codes](https://developers.stellar.org/docs/data/horizon/api-reference/errors/result-codes/transactions) and [Operation Result Codes](https://developers.stellar.org/docs/data/horizon/api-reference/errors/result-codes/operations) references.
+- Confirm whether the code is transaction-level (`TRANSACTION_CODE_INTERPRETATIONS`) or operation-level (`OPERATION_CODE_INTERPRETATIONS`) and match the exact snake_case identifier emitted by Stellar Horizon on Testnet.
 
-When a step fails because Stellar rejected the transaction, the run report's `error` object surfaces the raw Stellar codes alongside the esure-interpreted fields. This section maps every code the interpreter recognises to its retryability flag, category, and suggested action, so you can diagnose a failure without reading the source directly.
+### 2. Retryability Evidence
+- Set `retryable: true` only when re-submitting or refreshing transient state (such as sequence numbers, time bounds, or Testnet Friendbot funding) can resolve the failure without changing the scenario's fundamental authorization or structural validity.
+- Set `retryable: false` for deterministic validation, signature, or authorization errors (such as `tx_bad_auth`, `tx_missing_operation`, or invalid asset parameters) where blind retries will always fail.
+- Document the rationale in the `causes` array so callers know why the error is or is not retryable.
 
-### Error envelope example
+### 3. Explanation and Suggestion Style
+- Keep `summary` concise (2–6 words, no trailing period) and `explanation` in plain English focused on what happened on Stellar Testnet.
+- Write `suggestions` as actionable, imperative steps scoped strictly to **Stellar Testnet** workflows (for example, funding via Friendbot or updating Testnet trustlines). Never reference Mainnet, real-value assets, or secret seeds.
+- Never include raw secret keys, account seeds, or sensitive tokens in `summary`, `explanation`, `causes`, or `suggestions`.
 
-The `error` object in the report (see ["Error (optional)"](#error-optional) above) looks like this for a Stellar failure:
-
-```json
-{
-  "code": "STELLAR_TRANSACTION_FAILED",
-  "message": "Step 'submit-payment' failed with Stellar error tx_failed / op_underfunded",
-  "category": "stellar",
-  "retryable": true,
-  "failedStepId": "submit-payment",
-  "stellarTransactionCode": "tx_failed",
-  "stellarOperationCodes": ["op_underfunded"]
-}
-```
-
-`stellarTransactionCode` holds the transaction-level code; `stellarOperationCodes` holds zero or more operation-level codes from the same submission. Cross-reference both tables below to determine the full picture and next action.
-
-### Transaction-level codes
-
-| Code | Summary | Retryable | Suggested action |
-|------|---------|-----------|-----------------|
-| `tx_failed` | Transaction failed | No | Check the accompanying operation codes for the specific failure. |
-| `tx_too_early` | Transaction submitted too early | Yes | Wait until the minTime before submitting, or adjust time bounds if incorrect. |
-| `tx_too_late` | Transaction submitted too late | Yes | Generate a new transaction with updated time bounds and increase the window to account for delays. |
-| `tx_missing_operation` | Transaction has no operations | No | Add at least one operation to the transaction. |
-| `tx_bad_seq` | Invalid sequence number | Yes | Fetch fresh account data and use current sequence + 1; ensure only one transaction per account is in flight at a time. |
-| `tx_bad_auth` | Invalid signatures | No | Verify all required signers have signed the transaction and that signature weights meet threshold requirements. |
-| `tx_insufficient_balance` | Insufficient balance for transaction fees | Yes | Ensure the account has enough XLM for fees and reserves, and fund it before submitting. |
-| `tx_no_source_account` | Source account does not exist | Yes | Fund the account through Friendbot (Testnet) or a create account operation, and verify the public key and network are correct. |
-| `tx_insufficient_fee` | Transaction fee too low | Yes | Set the fee to at least BASE_FEE × number of operations and check current network fee stats. |
-| `tx_internal_error` | Internal Stellar error | Yes | Retry the transaction; contact Stellar support if the issue persists. |
-| `tx_not_supported` | Transaction type not supported | No | Check the protocol version and use supported transaction features. |
-
-### Operation-level codes
-
-| Code | Summary | Retryable | Suggested action |
-|------|---------|-----------|-----------------|
-| `op_inner` | Operation-specific error | No | None |
-| `op_bad_auth` | Insufficient authorization | No | Add required signatures, verify signature weights, and check account authorization settings. |
-| `op_no_source_account` | Operation source account does not exist | Yes | Create the account first and verify it exists on the network. |
-| `op_not_supported` | Operation not supported | No | Check the network protocol version and use supported operations. |
-| `op_too_many_subentries` | Too many sub-entries | No | Remove unused trustlines or offers, or use a different account. |
-| `op_exceeded_work_limit` | Operation exceeded work limit | No | Split the operation into multiple transactions or simplify it. |
-| `op_no_trust` | Trustline does not exist | Yes | The recipient must create a trustline before receiving the asset; verify asset code and issuer are correct. |
-| `op_underfunded` | Insufficient balance | Yes | Verify the account has sufficient balance, account for minimum XLM reserve requirements, and fund the account before retrying. |
-| `op_line_full` | Trustline limit exceeded | Yes | The recipient should increase the trustline limit, or reduce the payment amount. |
-| `op_no_issuer` | Asset issuer does not exist | Yes | Verify the issuer account exists and check the issuer public key is correct. |
-| `op_low_reserve` | Insufficient XLM reserve | Yes | Maintain the minimum XLM balance of (2 + sub-entries) × 0.5 XLM, and remove unused trustlines or offers to reduce the reserve requirement. |
-| `op_not_authorized` | Not authorized | Yes | Request authorization from the asset issuer and verify the account has the required authorization. |
-| `op_malformed` | Malformed operation | No | Verify all operation parameters are valid, check the amount is positive and within limits, and validate asset codes and public keys. |
-| `op_no_destination` | Destination account does not exist | Yes | Create the destination account first, or for XLM payments send ≥1 XLM to create it automatically. |
-| `op_src_not_authorized` | Source not authorized | Yes | The source account must request authorization from the issuer and check the asset authorization requirements. |
-| `op_src_no_trust` | Source has no trustline | Yes | The source account must create a trustline first. |
-| `op_under_dest_min` | Delivered amount below destination minimum | Yes | Lower destMin or raise sendAmount, and add orderbook liquidity along the path. |
-| `op_too_few_offers` | Not enough offers along the path | Yes | Increase sendMax or destAmount feasibility, provide liquidity for every hop in the path, and verify intermediate assets have funded offers. |
-| `op_invalid_limit` | Invalid trustline limit | No | Raise the limit above the current balance before reducing it, or keep the balance at zero before lowering a limit. |
-
-> **Note:** This table is derived directly from `esure-backend/src/stellar-error-interpreter.ts`. When the interpreter is updated, update this table to match.
+### 4. Required Unit Coverage
+- Add or update unit tests in `esure-backend/test/` verifying:
+  - Direct lookup of the new transaction or operation code returns the expected `summary`, `retryable` flag, non-empty `causes`, and actionable `suggestions`.
+  - Combined transaction + operation failure formatting produces a clear human-readable message without exposing secrets.
+  - Unknown/unmapped fallback codes continue to degrade gracefully.

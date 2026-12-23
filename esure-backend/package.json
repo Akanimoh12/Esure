@@ -84,6 +84,7 @@
     "bench:stores": "tsx scripts/benchmark-stores.ts",
     "dev": "tsx watch src/server.ts",
     "generate:api-types": "node scripts/generate-api-types.mjs",
+    "check:api-types": "node scripts/generate-api-types.mjs --check",
     "db:migrate": "tsx scripts/migrate.ts",
     "db:migrate:rollback-rehearse": "tsx scripts/migrate-rollback-rehearse.ts",
     "migrate:status": "tsx scripts/migrate-status.ts",
@@ -97,9 +98,7 @@
     "test:watch": "vitest",
     "typecheck": "npm run generate:api-types && tsc --noEmit",
     "check:links": "node scripts/check-links.mjs --offline",
-    "check": "npm run typecheck && npm test && npm run check:links",
-    "db:fixture-hash-report": "tsx scripts/generate-fixture-hash-report.ts",
-    "db:generate-fixture-manifest": "tsx scripts/generate-fixture-manifest.ts"
+    "check": "npm run check:api-types && npm run typecheck && npm test && npm run check:links"
   },
   "dependencies": {
     "@stellar/stellar-sdk": "^16.2.0",
