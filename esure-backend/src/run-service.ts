@@ -28,6 +28,8 @@ export interface RunMetricsSnapshot {
   terminalRuns: { passed: number; failed: number };
   rejectedStarts: { capacity: number; draining: number };
   runDuration: { count: number; totalMilliseconds: number };
+  /** Bounded failure-category counters keyed by safe error code (issue #423). */
+  failureCategories: Record<string, number>;
 }
 
 export interface RunLifecycleLog {
@@ -56,6 +58,7 @@ export class RunService {
   #drainingRejectedStarts = 0;
   #runDurationCount = 0;
   #runDurationTotalMilliseconds = 0;
+  #failureCounts = new Map<string, number>();
 
   constructor(
     private readonly store: RunStore,
@@ -98,6 +101,7 @@ export class RunService {
       terminalRuns: { passed: this.#passedRuns, failed: this.#failedRuns },
       rejectedStarts: { capacity: this.#capacityRejectedStarts, draining: this.#drainingRejectedStarts },
       runDuration: { count: this.#runDurationCount, totalMilliseconds: this.#runDurationTotalMilliseconds },
+      failureCategories: Object.fromEntries(this.#failureCounts),
     };
   }
 
@@ -218,6 +222,9 @@ export class RunService {
       const summary = summarize(result.steps, result.assertions);
       const passed = summary.stepsFailed === 0 && summary.assertionsFailed === 0;
       errorCode = passed ? undefined : "ASSERTION_FAILED";
+      if (!passed) {
+        this.#failureCounts.set("ASSERTION_FAILED", (this.#failureCounts.get("ASSERTION_FAILED") ?? 0) + 1);
+      }
       await this.#safeUpdate(id, {
         status: passed ? "passed" : "failed",
         completedAt: new Date(this.now()).toISOString(),
@@ -246,6 +253,8 @@ export class RunService {
       const assertions = current?.assertions ?? [];
       const normalizedError = normalizeError(error);
       errorCode = SAFE_RUN_ERROR_CODES.has(normalizedError.code) ? normalizedError.code : "INTERNAL_ERROR";
+      // Issue #423: track failure category by safe error code.
+      this.#failureCounts.set(errorCode, (this.#failureCounts.get(errorCode) ?? 0) + 1);
       await this.#safeUpdate(id, {
         status: "failed",
         completedAt: new Date(this.now()).toISOString(),
