@@ -28,25 +28,18 @@ npm test           # run unit/API tests
 npm run typecheck  # check types without emitting files
 npm run check      # typecheck and test
 npm run bench:stores -- 833 20 # offline bounded-store latency benchmark
-npm run db:migrate:rollback-rehearse # read-only rollback verification
+npm run recover:orphaned-runs -- --age-ms=3600000 # dry-run stale persisted reports
 ```
 
-### Migration rollback rehearsal
-
-Before a rollback, take a database backup or point-in-time snapshot. Rehearsal
-is read-only: it verifies applied migrations against the migration files,
-requires a matching `.down.sql` file, and reports destructive SQL operations.
-
-```bash
-export DATABASE_MIGRATION_URL='postgresql://esure_migrations:CHANGE_ME@localhost:5432/esure'
-npm run db:migrate:rollback-rehearse
-```
-
-Exit code `0` means every applied migration has a reviewed non-destructive
-down migration, `1` means the report found missing or destructive down
-migrations, and `2` means the rehearsal could not run. This command never
-executes rollback SQL. Operator-controlled execution must be performed
-separately in a maintenance window after backup verification.
+Orphan recovery defaults to a read-only dry-run. Review the eligible count,
+then pass `--apply` to mark stale nonterminal reports failed with an
+`ORPHANED_RUN` error; for example, `npm run recover:orphaned-runs --
+--age-ms=3600000 --apply`. The command only updates report state and never
+replays transactions. Reports newer than the age threshold and already
+terminal reports are excluded. The age threshold must be at least
+`RUN_TIMEOUT_MS`, preventing recovery before a normally executing run has
+reached its configured timeout. It requires the published PostgreSQL
+configuration (`DATABASE_URL`) and remains Testnet-only.
 
 On Windows, embedded PostgreSQL integration tests (including the Postgres
 run-store integration suite) are skipped when the required Visual C++ runtime
@@ -60,9 +53,13 @@ graceful shutdown to 30 seconds, and concurrent execution to two runs. The
 shutdown deadline can be configured from 1 to 120 seconds with
 `SHUTDOWN_TIMEOUT_MS`. Request rates, in-memory retention, body size, and
 concurrency are configurable through the bounded values documented in
-`.env.example`; the complete defaults, ranges, and secret-handling rules for
-every variable live in the
-[environment variable reference](../esure-docs/CONFIGURATION.md).
+`.env.example`. The process-local idempotency store defaults to 1,000 entries
+and 24 hours (`IDEMPOTENCY_MAX_ENTRIES` and `IDEMPOTENCY_RETENTION_MS`); its
+capacity is bounded from 1 to 100,000 and retention from 1 minute to 7 days.
+Idempotency retention is independent of run-report retention
+(`RUN_RETENTION_MS`, default 1 hour, maximum 24 hours). A replay can therefore
+still return existing run metadata after its report has expired; clients that
+need the report should retrieve it promptly.
 
 ## Initial endpoints
 

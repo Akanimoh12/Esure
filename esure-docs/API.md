@@ -67,11 +67,34 @@ Returns the public scenario definition or `404` when it is unavailable.
 These read-only routes require explicitly enabled PostgreSQL published mode.
 Public scenario create, update, archive, and delete routes remain disabled.
 
-The history `cursor` query parameter is optional. It must be a canonical
-decimal integer with no leading zeroes, greater than `0` and at most
-`2147483647`. Zero, signed or fractional values, leading zeroes, duplicate
-query parameters, and values outside the signed 32-bit integer range return
-`400 INVALID_REQUEST` before database access.
+### Exact-version scenario execution flow
+
+1. **Discover scenarios or paginated version history:**
+
+```bash
+curl -s http://localhost:3001/api/v1/scenarios
+curl -s "http://localhost:3001/api/v1/scenarios/issued-asset-payment/versions?limit=20&cursor=2"
+```
+
+When published persistence mode is disabled, `/versions` and `/versions/{version}` return `503 PERSISTENCE_REQUIRED`. When a scenario has no matching entries, `/versions` returns `404 SCENARIO_NOT_FOUND`.
+
+2. **Inspect or export an exact version (published mode):**
+
+```bash
+curl -s http://localhost:3001/api/v1/scenarios/issued-asset-payment/versions/1
+```
+
+3. **Execute an exact version:**
+
+```bash
+curl -s -X POST http://localhost:3001/api/v1/runs \
+  -H "content-type: application/json" \
+  -d '{"scenarioId":"issued-asset-payment","scenarioVersion":1,"inputs":{}}'
+```
+
+4. **Missing or mismatched version responses:**
+- In published mode, requesting a non-existent `scenarioVersion` returns `404 SCENARIO_VERSION_NOT_FOUND`.
+- In disabled (bundled) mode, requesting a `scenarioVersion` that differs from the bundled version returns `409 SCENARIO_VERSION_MISMATCH`.
 
 ## Start a run
 
@@ -148,9 +171,10 @@ request.
 
 ### Capacity
 
-If the store already holds 1000 entries, a new key returns
-`503 IDEMPOTENCY_CAPACITY`. Retry after existing entries expire (24 hours) or
-use a key that is already stored.
+The process-local store defaults to 1000 entries and can be configured from
+1 to 100000 with `IDEMPOTENCY_MAX_ENTRIES`. If it is full, a new key returns
+`503 IDEMPOTENCY_CAPACITY`. Retry after existing entries expire or use a key
+that is already stored.
 
 ### Process restart
 
@@ -160,13 +184,14 @@ deduplicated against the pre-restart run.
 
 ### Expired reports
 
-Default in-memory run report retention is 1 hour (`RUN_RETENTION_MS`), while
-idempotency entries last 24 hours. A replay within the idempotency window but
-after the report has expired returns the existing run metadata, but the report
-may no longer be retrievable: `GET /api/v1/runs/{runId}/report` returns `404`
-when the run is unknown and `409` when the run is not complete. Clients that
-need the report should download it promptly after completion rather than rely
-on replay.
+Idempotency entries default to 24 hours and can be configured from 1 minute to
+7 days with `IDEMPOTENCY_RETENTION_MS`. This window is independent of run report
+retention (`RUN_RETENTION_MS`), which defaults to 1 hour and is bounded to at
+most 24 hours. A replay within the idempotency window but after the report has
+expired returns the existing run metadata, but the report may no longer be
+retrievable: `GET /api/v1/runs/{runId}/report` returns `404` when the run is
+unknown and `409` when the run is not complete. Clients that need the report
+should download it promptly after completion rather than rely on replay.
 
 ### Multi-instance deployments
 

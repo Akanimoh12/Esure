@@ -932,6 +932,12 @@ function withTiming(result: StepResult, startedAt: string, startMark: number, cl
   return { ...result, startedAt, completedAt, durationMs };
 }
 function recordAssertion(assertions: AssertionResult[], result: AssertionResult, options: LedgerExecutionOptions): void { assertions.push(result); options.onAssertion?.(structuredClone(result)); }
+function withAssertionSubject(result: AssertionResult, definition: ScenarioAssertion): AssertionResult {
+  if ("account" in definition && "asset" in definition) return { ...result, subject: { account: definition.account, asset: definition.asset } };
+  if ("account" in definition) return { ...result, subject: { account: definition.account } };
+  if ("step" in definition) return { ...result, subject: { step: definition.step } };
+  return result;
+}
 function basicStep(id: string, type: string, message: string): StepResult { return { id, type, status: "passed", message }; }
 function transactionStep(id: string, type: string, response: Horizon.HorizonApi.SubmitTransactionResponse): StepResult {
   const responseRecord = response as unknown as Record<string, unknown>;

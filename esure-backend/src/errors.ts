@@ -56,6 +56,14 @@ export class RunDrainingError extends SafeRunError {
   }
 }
 
+/**
+ * Only these failures prove no run was admitted. Post-admission failures must
+ * remain attached to the key for replay, even when their reports are retryable.
+ */
+export function isRetrySafeRunStartError(error: unknown): boolean {
+  return error instanceof RunCapacityError || error instanceof RunDrainingError;
+}
+
 export class StepTimeoutError extends SafeRunError {
   constructor(stepId: string, timeoutMs: number) {
     super({
