@@ -384,7 +384,7 @@ describe("Dashboard URL Restoration", () => {
     fireEvent.click(runButton);
     
     await waitFor(() => {
-      expect(startRunMock).toHaveBeenCalledWith("xlm-payment");
+      expect(startRunMock).toHaveBeenCalledWith("xlm-payment", 1, expect.any(String));
     });
     
     expect(mockReplace).toHaveBeenCalledWith("/dashboard?runId=run-123", { scroll: false });
@@ -662,12 +662,19 @@ describe("Scenario definition preview, rate limiting, and ARIA announcements (#3
       contentHash: "hash-full-123456789",
       network: "testnet",
       schemaVersion: 1,
-      accounts: [{ id: "acc1", label: "Sender" }],
-      assets: [{ code: "XLM", issuer: "native" }],
-      steps: [{ id: "step1", description: "Send payment" }],
-      assertions: [{ id: "ast1", description: "Balance check" }],
+      accounts: [{ id: "acc1", generate: true, fund: true }],
+      assets: [{ id: "xlm", type: "native", code: "XLM", issuer: "native" }],
+      steps: [{ id: "step1", type: "payment", description: "Send payment" }],
+      assertions: [{ type: "stepSucceeded", step: "step1" }],
     };
     vi.spyOn(api, "getScenario").mockResolvedValueOnce(mockDetail);
+    if (!window.URL.createObjectURL) window.URL.createObjectURL = vi.fn();
+    if (!window.URL.revokeObjectURL) window.URL.revokeObjectURL = vi.fn();
+    const createUrlSpy = vi.spyOn(window.URL, "createObjectURL").mockReturnValue("blob:scenario-json");
+    const revokeUrlSpy = vi.spyOn(window.URL, "revokeObjectURL").mockImplementation(() => {});
+    const anchorClickSpy = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (this: HTMLAnchorElement) {
+      expect(this.download).toBe("xlm-payment-v1.json");
+    });
 
     render(<Dashboard />);
     await act(async () => { await Promise.resolve(); });
@@ -684,6 +691,11 @@ describe("Scenario definition preview, rate limiting, and ARIA announcements (#3
       expect(screen.getByText("Detailed description of XLM payment.")).toBeDefined();
       expect(screen.getByText("hash-full-123456789")).toBeDefined();
     });
+
+    fireEvent.click(screen.getByRole("button", { name: "Download JSON" }));
+    expect(createUrlSpy).toHaveBeenCalledWith(expect.any(Blob));
+    expect(anchorClickSpy).toHaveBeenCalledTimes(1);
+    expect(revokeUrlSpy).toHaveBeenCalledWith("blob:scenario-json");
   });
 
   it("handles 429 RateLimitError with retry countdown (#39)", async () => {
@@ -907,6 +919,68 @@ describe("Dashboard Report Download Feedback (#45)", () => {
       await Promise.resolve();
     });
     expect(screen.getByText("Backend service is temporarily unavailable. Please try again shortly.")).toBeDefined();
+  });
+});
+
+describe("Dashboard bulk scenario export (#366)", () => {
+  beforeEach(() => {
+    vi.spyOn(api, "listScenarios").mockResolvedValue(mockScenarios);
+    mockSearchParams = new URLSearchParams();
+    if (!window.URL.createObjectURL) window.URL.createObjectURL = vi.fn();
+    if (!window.URL.revokeObjectURL) window.URL.revokeObjectURL = vi.fn();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it("exports only selected Testnet scenarios and releases the generated file URL", async () => {
+    const detailFor = (id: string): api.ScenarioDetail => {
+      const summary = mockScenarios.find((scenario) => scenario.id === id);
+      if (!summary) throw new Error(`Unknown scenario ${id}`);
+      return {
+        ...summary,
+        network: "testnet",
+        schemaVersion: 1,
+        accounts: [],
+        assets: [],
+        steps: [{ id: "payment", type: "payment", amount: "12.0000001" }],
+        assertions: [],
+      };
+    };
+    const getScenarioMock = vi.spyOn(api, "getScenario")
+      .mockImplementation(async (id) => detailFor(id));
+    const createUrlSpy = vi.spyOn(window.URL, "createObjectURL").mockReturnValue("blob:scenario-bundle");
+    const revokeUrlSpy = vi.spyOn(window.URL, "revokeObjectURL").mockImplementation(() => {});
+    const anchorClickSpy = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+
+    render(<Dashboard />);
+    await screen.findByText("03 AVAILABLE");
+
+    fireEvent.click(screen.getByRole("button", { name: "Select XLM payment for export" }));
+    fireEvent.click(screen.getByRole("button", { name: "Select Issued asset payment for export" }));
+    fireEvent.click(screen.getByRole("button", { name: "Export selected JSON" }));
+
+    await waitFor(() => expect(createUrlSpy).toHaveBeenCalledWith(expect.any(Blob)));
+    expect(getScenarioMock.mock.calls.map(([id]) => id)).toEqual(["xlm-payment", "issued-asset-payment"]);
+    expect(anchorClickSpy).toHaveBeenCalledTimes(1);
+    expect(revokeUrlSpy).toHaveBeenCalledWith("blob:scenario-bundle");
+  });
+
+  it("shows malformed detail errors and does not create a partial export", async () => {
+    vi.spyOn(api, "getScenario").mockRejectedValue(
+      new api.ApiError("The server returned an invalid response. Please try again.", "INVALID_RESPONSE", 200),
+    );
+    const createUrlSpy = vi.spyOn(window.URL, "createObjectURL").mockReturnValue("blob:unused");
+
+    render(<Dashboard />);
+    await screen.findByText("03 AVAILABLE");
+    fireEvent.click(screen.getByRole("button", { name: "Select XLM payment for export" }));
+    fireEvent.click(screen.getByRole("button", { name: "Export selected JSON" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("INVALID_RESPONSE");
+    expect(createUrlSpy).not.toHaveBeenCalled();
   });
 });
 

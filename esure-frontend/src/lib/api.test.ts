@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ApiError, compareReports, getRun, listScenarios, parseReportJson, startRun, type RunReport, type ScenarioSummary } from "./api";
-import { ApiError, RateLimitError, getRun, listScenarios, parseRetryAfter, startRun, type RunReport, type ScenarioSummary } from "./api";
+import { ApiError, RateLimitError, compareReports, createAuthorableScenario, createScenarioBundle, getRun, getScenario, getScenarioJsonFilename, listScenarios, parseReportJson, parseRetryAfter, startRun, MAX_BULK_EXPORT_SCENARIOS, type RunReport, type ScenarioDetail, type ScenarioSummary } from "./api";
 
 const scenario: ScenarioSummary = {
   id: "xlm-payment",
@@ -88,6 +87,39 @@ describe("frontend API response validation", () => {
     await expectInvalidResponse(listScenarios());
   });
 
+  it("rejects malformed scenario details for export", async () => {
+    mockResponse(JSON.stringify({
+      id: scenario.id,
+      version: 1,
+      name: scenario.name,
+      description: scenario.description,
+      contentHash: scenario.contentHash,
+      network: "testnet",
+      schemaVersion: 1,
+      accounts: [],
+      assets: [],
+      steps: [null],
+      assertions: [],
+    }));
+
+    await expectInvalidResponse(getScenario(scenario.id));
+
+    mockResponse(JSON.stringify({
+      id: scenario.id,
+      version: 1,
+      name: scenario.name,
+      description: scenario.description,
+      contentHash: scenario.contentHash,
+      network: "mainnet",
+      schemaVersion: 1,
+      accounts: [],
+      assets: [],
+      steps: [],
+      assertions: [],
+    }));
+    await expectInvalidResponse(getScenario(scenario.id));
+  });
+
   it("rejects unknown run statuses and malformed report arrays", async () => {
     mockResponse(JSON.stringify({ ...run, status: "complete" }));
     await expectInvalidResponse(getRun("run-123"));
@@ -118,7 +150,35 @@ describe("frontend API response validation", () => {
     expect(result.error?.failedStepId).toBe("pay");
 
     mockResponse(JSON.stringify(run));
-    await expect(startRun("xlm-payment")).resolves.toEqual(run);
+    await expect(startRun("xlm-payment", 1)).resolves.toEqual(run);
+  });
+
+  it("sends the exact old or current scenario version and never omits it", async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify(run), { status: 200, headers: { "content-type": "application/json" } }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ ...run, scenarioVersion: 2 }), { status: 200, headers: { "content-type": "application/json" } }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(startRun("xlm-payment", 1, "old-key")).resolves.toEqual(run);
+    await expect(startRun("xlm-payment", 2, "current-key")).resolves.toEqual({ ...run, scenarioVersion: 2 });
+
+    const oldPayload = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body));
+    const currentPayload = JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body));
+    expect(oldPayload).toEqual({ scenarioId: "xlm-payment", scenarioVersion: 1, inputs: {} });
+    expect(currentPayload).toEqual({ scenarioId: "xlm-payment", scenarioVersion: 2, inputs: {} });
+  });
+
+  it("does not retry or replace a removed version with the latest version", async () => {
+    mockResponse(JSON.stringify({
+      error: {
+        code: "SCENARIO_VERSION_NOT_FOUND",
+        message: "Scenario xlm-payment version 1 is not available.",
+      },
+    }), 404);
+
+    const error = await startRun("xlm-payment", 1).catch((reason: unknown) => reason);
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error).toMatchObject({ code: "SCENARIO_VERSION_NOT_FOUND", status: 404 });
   });
 
   it("does not expose malformed upstream bodies for unsuccessful responses", async () => {
@@ -133,6 +193,89 @@ describe("frontend API response validation", () => {
     });
     if (!(error instanceof ApiError)) throw new Error("Expected ApiError");
     expect(error.message).not.toContain("private upstream diagnostic");
+  });
+});
+
+describe("scenario bundle export", () => {
+  const detail = (id: string, version: number, amount: string): ScenarioDetail => ({
+    id,
+    version,
+    name: id,
+    description: `${id} on Testnet.`,
+    contentHash: `sha256:${id}`,
+    network: "testnet",
+    schemaVersion: 1,
+    accounts: [],
+    assets: [],
+    steps: [{ id: "payment", type: "payment", amount }],
+    assertions: [{ type: "balanceEquals", amount }],
+  });
+
+  it("uses stable ordering and preserves exact amount strings with version/hash provenance", () => {
+    const amount = "9007199254740993.0000001";
+    const bundle = createScenarioBundle([
+      detail("z-scenario", 3, amount),
+      detail("a-scenario", 2, amount),
+    ]);
+
+    expect(bundle).toMatchObject({
+      format: "esure-scenario-bundle",
+      formatVersion: 1,
+      network: "testnet",
+      scenarios: [
+        { id: "a-scenario", version: 2, contentHash: "sha256:a-scenario" },
+        { id: "z-scenario", version: 3, contentHash: "sha256:z-scenario" },
+      ],
+    });
+    expect(JSON.stringify(bundle)).toContain(`"amount":"${amount}"`);
+  });
+
+  it("limits the bundle size", () => {
+    const scenarios = Array.from({ length: MAX_BULK_EXPORT_SCENARIOS + 1 }, (_, index) =>
+      detail(`scenario-${index}`, 1, "1.0000000"),
+    );
+
+    expect(() => createScenarioBundle(scenarios)).toThrow(/Select between 1 and 20 scenarios/);
+  });
+});
+
+describe("authorable scenario export", () => {
+  const detail: ScenarioDetail = {
+    id: "xlm-payment",
+    version: 4,
+    name: "XLM payment",
+    description: "Send XLM on Testnet.",
+    contentHash: "sha256:provenance-only",
+    network: "testnet",
+    schemaVersion: 1,
+    accounts: [{ id: "sender", generate: true, fund: true }],
+    assets: [{ id: "xlm", type: "native" }],
+    steps: [{ id: "pay", type: "payment", amount: "1.0000001" }],
+    assertions: [{ type: "stepSucceeded", step: "pay" }],
+  };
+
+  it("creates canonical authorable JSON without contentHash and preserves the version and amount", () => {
+    const definition = createAuthorableScenario(detail);
+
+    expect(definition).toEqual({
+      schemaVersion: 1,
+      id: "xlm-payment",
+      version: 4,
+      name: "XLM payment",
+      description: "Send XLM on Testnet.",
+      network: "testnet",
+      accounts: detail.accounts,
+      assets: detail.assets,
+      steps: detail.steps,
+      assertions: detail.assertions,
+    });
+    expect(JSON.stringify(definition)).not.toContain("contentHash");
+    expect(JSON.stringify(definition)).toContain('"amount":"1.0000001"');
+  });
+
+  it("uses a stable ID/version filename and rejects unsafe identifiers", () => {
+    expect(getScenarioJsonFilename(detail.id, detail.version)).toBe("xlm-payment-v4.json");
+    expect(() => getScenarioJsonFilename("../xlm-payment", 4)).toThrow(/valid scenario ID and version/);
   });
 });
 
