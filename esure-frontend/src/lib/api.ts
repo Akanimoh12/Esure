@@ -4,6 +4,22 @@ export interface ScenarioSummary {
   name: string;
   description: string;
   contentHash: string;
+  publishedAt?: string;
+  updatedAt?: string;
+  versionCount?: number;
+  tags?: string[];
+}
+
+export interface ScenarioVersionSummary {
+  version: number;
+  schemaVersion: number;
+  contentHash: string;
+  createdAt: string;
+}
+
+export interface ScenarioVersionHistory {
+  items: ScenarioVersionSummary[];
+  nextCursor?: number;
 }
 
 export type RunStatus = "requested" | "validating" | "running" | "passed" | "failed";
@@ -25,6 +41,8 @@ export interface AssertionResult {
   expected: JsonValue;
   actual: JsonValue;
   message: string;
+  /** Optional stable subject reference used to match assertions across reports. */
+  subjectRef?: string;
 }
 
 export interface RunReport {
@@ -37,6 +55,8 @@ export interface RunReport {
   status: RunStatus;
   createdAt: string;
   completedAt?: string;
+  /** Untrusted optional hint; malformed values must not invalidate a report. */
+  expiresAt?: unknown;
   steps: StepResult[];
   assertions: AssertionResult[];
   summary: {
@@ -148,7 +168,10 @@ function isScenarioSummary(value: unknown): value is ScenarioSummary {
     && value.version > 0
     && isString(value.name)
     && isString(value.description)
-    && isString(value.contentHash);
+    && isString(value.contentHash)
+    && (value.publishedAt === undefined || isString(value.publishedAt))
+    && (value.updatedAt === undefined || isString(value.updatedAt))
+    && (value.versionCount === undefined || isNonNegativeInteger(value.versionCount));
 }
 
 function isScenarioList(value: unknown): value is { items: ScenarioSummary[] } {
@@ -278,6 +301,7 @@ export interface AssertionComparison {
   statusA?: "passed" | "failed";
   statusB?: "passed" | "failed";
   statusChange: "unchanged" | "added" | "removed" | "changed";
+  evidenceChanged?: boolean;
 }
 
 export interface ReportComparison {
@@ -385,27 +409,26 @@ export function compareReports(a: RunReport, b: RunReport): ReportComparison {
     }
   }
 
-  // Assertion comparison using documented stable occurrence keys: `${type}#${index}`
-  // index is occurrence count of this assertion type in the report
-  function getAssertionKeyMap(assertions: AssertionResult[]) {
-    const keyMap = new Map<string, AssertionResult>();
+  // Assertion comparison keyed by subject reference when present, falling back
+  // to stable occurrence keys (`${type}#${occurrence}`). The type is stored
+  // alongside the key so assertion types containing "#" cannot corrupt it.
+  function buildAssertionKeyMap(assertions: AssertionResult[]) {
+    const keyMap = new Map<string, { type: string; assertion: AssertionResult }>();
+    const refMap = new Map<string, AssertionResult[]>();
     const counts = new Map<string, number>();
+
     for (const assertion of assertions) {
       const count = counts.get(assertion.type) ?? 0;
       counts.set(assertion.type, count + 1);
-      const key = `${assertion.type}#${count}`;
-      keyMap.set(key, assertion);
+      const key = assertion.subjectRef ?? `${assertion.type}#${count}`;
+      keyMap.set(key, { type: assertion.type, assertion });
     }
+
     return keyMap;
   }
 
-  const assertMapA = getAssertionKeyMap(a.assertions);
-  const assertMapB = getAssertionKeyMap(b.assertions);
-
-  const allAssertKeys = new Set<string>([
-    ...assertMapA.keys(),
-    ...assertMapB.keys(),
-  ]);
+  const assertMapA = buildAssertionKeyMap(a.assertions);
+  const assertMapB = buildAssertionKeyMap(b.assertions);
 
   const assertionComparisons: AssertionComparison[] = [];
   let assertionsAdded = 0;
@@ -413,21 +436,37 @@ export function compareReports(a: RunReport, b: RunReport): ReportComparison {
   let assertionsChanged = 0;
   let assertionsUnchanged = 0;
 
+  const allAssertKeys = new Set<string>([
+    ...assertMapA.keys(),
+    ...assertMapB.keys(),
+  ]);
+
   for (const key of allAssertKeys) {
-    const assertA = assertMapA.get(key);
-    const assertB = assertMapB.get(key);
-    const type = key.split("#")[0];
+    const entryA = assertMapA.get(key);
+    const entryB = assertMapB.get(key);
+    const assertA = entryA?.assertion;
+    const assertB = entryB?.assertion;
+    const type = (entryB ?? entryA)!.type;
 
     if (assertA && assertB) {
-      const change = assertA.status === assertB.status ? "unchanged" : "changed";
-      if (change === "unchanged") assertionsUnchanged++;
-      else assertionsChanged++;
+      const statusChange = assertA.status === assertB.status ? "unchanged" : "changed";
+      const evidenceChanged =
+        canonicalJson(assertA.expected) !== canonicalJson(assertB.expected)
+        || canonicalJson(assertA.actual) !== canonicalJson(assertB.actual);
+
+      if (statusChange === "unchanged" && !evidenceChanged) {
+        assertionsUnchanged++;
+      } else {
+        assertionsChanged++;
+      }
+
       assertionComparisons.push({
         key,
         type,
         statusA: assertA.status,
         statusB: assertB.status,
-        statusChange: change,
+        statusChange: statusChange === "unchanged" && evidenceChanged ? "changed" : statusChange,
+        evidenceChanged: evidenceChanged && statusChange === "unchanged",
       });
     } else if (assertA && !assertB) {
       assertionsRemoved++;
@@ -471,6 +510,73 @@ export function compareReports(a: RunReport, b: RunReport): ReportComparison {
       assertionsChanged,
       assertionsUnchanged,
     },
+  };
+}
+
+/** Versioned comparison artifact format (issue #202). */
+export interface ComparisonArtifact {
+  /** Format version — bump when the shape changes. */
+  comparisonFormatVersion: 1;
+  exportedAt: string;
+  reportA: {
+    id: string;
+    scenarioId: string;
+    scenarioVersion: number;
+    scenarioContentHash: string;
+    network: string;
+    status: RunStatus;
+    createdAt: string;
+    completedAt?: string;
+  };
+  reportB: {
+    id: string;
+    scenarioId: string;
+    scenarioVersion: number;
+    scenarioContentHash: string;
+    network: string;
+    status: RunStatus;
+    createdAt: string;
+    completedAt?: string;
+  };
+  comparison: ReportComparison;
+}
+
+/**
+ * Build a versioned JSON artifact capturing all comparison data (issue #202).
+ * The returned value is deterministic: same two reports always produce the
+ * same artifact (modulo `exportedAt`), so callers can compare artifacts for
+ * test purposes by stripping that field.
+ */
+export function buildComparisonArtifact(
+  reportA: RunReport,
+  reportB: RunReport,
+  comparison: ReportComparison,
+  now: () => string = () => new Date().toISOString(),
+): ComparisonArtifact {
+  return {
+    comparisonFormatVersion: 1,
+    exportedAt: now(),
+    reportA: {
+      id: reportA.id,
+      scenarioId: reportA.scenarioId,
+      scenarioVersion: reportA.scenarioVersion,
+      scenarioContentHash: reportA.scenarioContentHash,
+      network: reportA.network,
+      status: reportA.status,
+      createdAt: reportA.createdAt,
+      ...(reportA.completedAt !== undefined && { completedAt: reportA.completedAt }),
+    },
+    reportB: {
+      id: reportB.id,
+      scenarioId: reportB.scenarioId,
+      scenarioVersion: reportB.scenarioVersion,
+      scenarioContentHash: reportB.scenarioContentHash,
+      network: reportB.network,
+      status: reportB.status,
+      createdAt: reportB.createdAt,
+      ...(reportB.completedAt !== undefined && { completedAt: reportB.completedAt }),
+    },
+    comparison,
   };
 }
 
@@ -612,6 +718,29 @@ export function getScenario(scenarioId: string, signal?: AbortSignal): Promise<S
   return request(`/api/backend/api/v1/scenarios/${encodeURIComponent(scenarioId)}`, { signal }, isScenarioDetail);
 }
 
+export function getScenarioVersions(scenarioId: string, limit: number, cursor: number | undefined, signal?: AbortSignal): Promise<ScenarioVersionHistory> {
+  const url = `/api/backend/api/v1/scenarios/${encodeURIComponent(scenarioId)}/versions?limit=${limit}${cursor !== undefined ? `&cursor=${cursor}` : ""}`;
+  return request(url, { signal }, (data): data is ScenarioVersionHistory => {
+    if (!isRecord(data)) return false;
+    if (!Array.isArray(data.items)) return false;
+    return data.nextCursor === undefined || typeof data.nextCursor === "number";
+  });
+}
+
+export function getScenarioVersion(scenarioId: string, version: number, signal?: AbortSignal): Promise<ScenarioDetail> {
+  const url = `/api/backend/api/v1/scenarios/${encodeURIComponent(scenarioId)}/versions/${encodeURIComponent(String(version))}`;
+  return request(url, { signal }, isScenarioDetail);
+}
+
+export async function downloadScenarioDefinition(scenarioId: string, version: number, signal?: AbortSignal): Promise<string> {
+  const url = `/api/backend/api/v1/scenarios/${encodeURIComponent(scenarioId)}/versions/${encodeURIComponent(String(version))}/export?format=json`;
+  const response = await fetch(url, { signal, headers: { accept: "application/json" } });
+  if (!response.ok) {
+    throw new ApiError("Failed to download scenario definition.", "DOWNLOAD_FAILED", response.status);
+  }
+  return response.text();
+}
+
 export function parseRetryAfter(value: string | null, maxSeconds = 60): number | null {
   if (!value) return null;
   const numeric = Number(value.trim());
@@ -622,6 +751,17 @@ export function parseRetryAfter(value: string | null, maxSeconds = 60): number |
     return Math.min(Math.max(seconds, 0), maxSeconds);
   }
   return null;
+}
+
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return "[" + value.map((v) => canonicalJson(v)).join(",") + "]";
+  }
+  const keys = Object.keys(value as Record<string, unknown>).sort();
+  return "{" + keys.map((k) => `"${k}":${canonicalJson((value as Record<string, unknown>)[k])}`).join(",") + "}";
 }
 
 export class RateLimitError extends ApiError {

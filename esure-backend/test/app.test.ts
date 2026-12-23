@@ -1,13 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { buildApp } from "../src/app.js";
-import { closeAfterDrain, type AppInstance } from "../src/app.js";
+import { buildApp, closeAfterDrain, type AppInstance } from "../src/app.js";
 import type { LedgerExecution, LedgerGateway, Scenario } from "../src/domain.js";
 import type { AppConfig } from "../src/config.js";
 import { SafeRunError } from "../src/errors.js";
 import { DatabaseUnavailableError } from "../src/database.js";
-import { createScenarioRegistry } from "../src/scenarios.js";
+import { RunService, type RunLifecycleLog } from "../src/run-service.js";
 import { InMemoryRunStore } from "../src/run-store.js";
-import { RunService } from "../src/run-service.js";
+import { createScenarioRegistry } from "../src/scenarios.js";
 import { completeScenario } from "./fixtures.js";
 
 const config: AppConfig = {
@@ -18,7 +17,9 @@ const config: AppConfig = {
   friendbotUrl: "https://friendbot.stellar.org",
   runTimeoutMs: 5_000,
   stepTimeoutMs: 1_000,
+  shutdownTimeoutMs: 30_000,
   maxConcurrentRuns: 2,
+  metricsEnabled: false,
   maxConcurrentFriendbotRequests: 5,
   maxStoredRuns: 100,
   runRetentionMs: 60_000,
@@ -32,6 +33,8 @@ const config: AppConfig = {
   databaseConnectionTimeoutMs: 5_000,
   databaseQueryTimeoutMs: 5_000,
   databaseIdleTimeoutMs: 10_000,
+  idempotencyMaxEntries: 1_000,
+  idempotencyRetentionMs: 86_400_000,
 };
 
 const ledger: LedgerGateway = {
@@ -43,8 +46,18 @@ const ledger: LedgerGateway = {
 
 const apps: AppInstance[] = [];
 
-function createApp(options: { config?: AppConfig; ledger?: LedgerGateway; clock?: () => number } = {}) {
-  const app = buildApp({ config: options.config ?? config, ledger: options.ledger ?? ledger, ...(options.clock ? { clock: options.clock } : {}) });
+function createApp(options: {
+  config?: AppConfig;
+  ledger?: LedgerGateway;
+  clock?: () => number;
+  runLogger?: { info(fields: RunLifecycleLog): void };
+} = {}) {
+  const app = buildApp({
+    config: options.config ?? config,
+    ledger: options.ledger ?? ledger,
+    ...(options.clock ? { clock: options.clock } : {}),
+    ...(options.runLogger ? { runLogger: options.runLogger } : {}),
+  });
   apps.push(app);
   return app;
 }
@@ -55,10 +68,92 @@ afterEach(async () => {
 });
 
 describe("Esure API", () => {
+  it("rejects malformed run IDs on status and report routes before store access", async () => {
+    const app = createApp();
+    const getRun = vi.spyOn(app.runs, "get");
+    const urls = [
+      "/api/v1/runs/not-a-uuid",
+      "/api/v1/runs/not-a-uuid/report",
+    ];
+
+    for (const url of urls) {
+      const response = await app.inject({ method: "GET", url });
+      expect(response.statusCode).toBe(400);
+      expect(response.json().error).toMatchObject({
+        code: "INVALID_REQUEST",
+        message: "The request did not match the API schema.",
+      });
+    }
+
+    expect(getRun).not.toHaveBeenCalled();
+  });
+
   it("reports Testnet health", async () => {
     const response = await createApp().inject({ method: "GET", url: "/health" });
     expect(response.statusCode).toBe(200);
     expect(response.json()).toEqual({ status: "ok", network: "testnet" });
+  });
+
+  it("disables process metrics unless explicitly enabled", async () => {
+    const response = await createApp().inject({ method: "GET", url: "/metrics" });
+    expect(response.statusCode).toBe(404);
+  });
+
+  it("exposes only bounded aggregate metrics when enabled", async () => {
+    const app = createApp({ config: { ...config, metricsEnabled: true } });
+    const response = await app.inject({ method: "GET", url: "/metrics" });
+    expect(response.statusCode).toBe(200);
+    expect(response.headers["content-type"]).toContain("text/plain");
+    expect(response.body).toContain('esure_terminal_runs_total{outcome="passed"} 0');
+    expect(response.body).toContain('esure_rejected_run_starts_total{reason="capacity"} 0');
+    expect(response.body).toContain("esure_run_duration_seconds_count 0");
+    expect([...response.body.matchAll(/\{([^}]+)\}/g)].map((match) => match[1])).toEqual([
+      'outcome="passed"',
+      'outcome="failed"',
+      'reason="capacity"',
+      'reason="draining"',
+    ]);
+    expect(response.body).not.toContain("test-scenario");
+    expect(response.body).not.toContain("account");
+    expect(response.body).not.toContain("scenario=");
+  });
+
+  it("correlates structured run lifecycle logs with the request without logging its body", async () => {
+    const events: RunLifecycleLog[] = [];
+    const app = createApp({ runLogger: { info: (event) => events.push(event) } });
+    const response = await app.inject({
+      method: "POST",
+      url: "/api/v1/runs",
+      headers: { "request-id": "request-correlation-1" },
+      payload: { scenarioId: "xlm-payment", inputs: {} },
+    });
+    const runId = response.json().id as string;
+    await vi.waitFor(() => expect(events).toHaveLength(2));
+
+    expect(events[0]).toMatchObject({
+      event: "run.started",
+      runId,
+      scenarioId: "xlm-payment",
+      scenarioVersion: 1,
+      requestId: expect.any(String),
+      status: "requested",
+    });
+    expect(events[1]).toMatchObject({
+      event: "run.completed",
+      runId,
+      requestId: events[0]!.requestId,
+      status: "passed",
+    });
+    expect(JSON.stringify(events)).not.toContain("inputs");
+    expect(Object.keys(events[0]!).sort()).toEqual([
+      "durationMs",
+      "event",
+      "requestId",
+      "runId",
+      "scenarioId",
+      "scenarioVersion",
+      "status",
+    ]);
   });
 
   it("reports explicitly disabled persistence readiness on the unchanged P1 path", async () => {
@@ -370,11 +465,102 @@ describe("Esure API", () => {
       const first = await app.inject({ method: "POST", url: "/api/v1/runs", payload: { scenarioId: "xlm-payment" } });
       const firstId = first.json().id as string;
       await vi.waitFor(async () => expect((await app.inject({ method: "GET", url: `/api/v1/runs/${firstId}` })).json().status).toBe("passed"));
+      const firstRead = await app.inject({ method: "GET", url: `/api/v1/runs/${firstId}` });
       // Starting a second run evicts the first terminal run once the store is at capacity.
       await app.inject({ method: "POST", url: "/api/v1/runs", payload: { scenarioId: "xlm-payment" } });
-      const evicted = await app.inject({ method: "GET", url: `/api/v1/runs/${firstId}` });
+      const evicted = await app.inject({
+        method: "GET",
+        url: `/api/v1/runs/${firstId}`,
+        headers: { "if-none-match": firstRead.headers.etag as string },
+      });
       expect(evicted.statusCode).toBe(404);
       expect(evicted.json().error.code).toBe("RUN_NOT_FOUND");
+    });
+  });
+
+  describe("conditional run report reads (#163)", () => {
+    it("returns a revalidation ETag and an empty 304 for an unchanged existing report", async () => {
+      const app = createApp();
+      const started = await app.inject({ method: "POST", url: "/api/v1/runs", payload: { scenarioId: "xlm-payment" } });
+      const id = started.json().id as string;
+      await vi.waitFor(async () => {
+        const response = await app.inject({ method: "GET", url: `/api/v1/runs/${id}` });
+        expect(response.json().status).toBe("passed");
+      });
+
+      const first = await app.inject({ method: "GET", url: `/api/v1/runs/${id}` });
+      const etag = first.headers.etag as string;
+      expect(etag).toMatch(/^"[a-f0-9]{64}"$/);
+      expect(first.headers["cache-control"]).toBe("no-cache");
+      expect(first.statusCode).toBe(200);
+
+      const unchanged = await app.inject({
+        method: "GET",
+        url: `/api/v1/runs/${id}`,
+        headers: { "if-none-match": `"stale", W/${etag}` },
+      });
+      expect(unchanged.statusCode).toBe(304);
+      expect(unchanged.body).toBe("");
+
+      const downloaded = await app.inject({ method: "GET", url: `/api/v1/runs/${id}/report` });
+      const downloadEtag = downloaded.headers.etag as string;
+      expect(downloaded.statusCode).toBe(200);
+      const unchangedDownload = await app.inject({
+        method: "GET",
+        url: `/api/v1/runs/${id}/report`,
+        headers: { "if-none-match": downloadEtag },
+      });
+      expect(unchangedDownload.statusCode).toBe(304);
+      expect(unchangedDownload.body).toBe("");
+    });
+
+    it("changes the ETag when evidence or terminal status changes", async () => {
+      let resolveExecution!: (execution: LedgerExecution) => void;
+      let executionOptions: LedgerExecutionOptions | undefined;
+      const activeLedger: LedgerGateway = {
+        execute: vi.fn((_scenario, options) => {
+          executionOptions = options;
+          return new Promise<LedgerExecution>((resolve) => { resolveExecution = resolve; });
+        }),
+      };
+      const app = createApp({ ledger: activeLedger });
+      const started = await app.inject({ method: "POST", url: "/api/v1/runs", payload: { scenarioId: "xlm-payment" } });
+      const id = started.json().id as string;
+      await vi.waitFor(() => expect(activeLedger.execute).toHaveBeenCalled());
+
+      const initial = await app.inject({ method: "GET", url: `/api/v1/runs/${id}` });
+      const initialTag = initial.headers.etag as string;
+      expect(initial.json().steps).toEqual([]);
+
+      const step = { id: "send-xlm", type: "payment", status: "passed" as const, message: "Confirmed." };
+      executionOptions?.onStep?.(step);
+      let evidenceRead = initial;
+      await vi.waitFor(async () => {
+        evidenceRead = await app.inject({ method: "GET", url: `/api/v1/runs/${id}` });
+        expect(evidenceRead.json().steps).toEqual([step]);
+      });
+      const evidenceTag = evidenceRead.headers.etag as string;
+      expect(evidenceTag).not.toBe(initialTag);
+      expect((await app.inject({
+        method: "GET",
+        url: `/api/v1/runs/${id}`,
+        headers: { "if-none-match": initialTag },
+      })).statusCode).toBe(200);
+
+      resolveExecution({ steps: [step], assertions: [] });
+      let terminalRead = evidenceRead;
+      await vi.waitFor(async () => {
+        terminalRead = await app.inject({ method: "GET", url: `/api/v1/runs/${id}` });
+        expect(terminalRead.json().status).toBe("passed");
+      });
+      expect(terminalRead.headers.etag).not.toBe(evidenceTag);
+      const terminalTag = terminalRead.headers.etag as string;
+      const unchangedTerminal = await app.inject({
+        method: "GET",
+        url: `/api/v1/runs/${id}`,
+        headers: { "if-none-match": terminalTag },
+      });
+      expect(unchangedTerminal.statusCode).toBe(304);
     });
   });
 
@@ -437,6 +623,10 @@ describe("Esure API", () => {
       ["/api/v1/scenarios/xlm-payment/versions?limit=0"],
       ["/api/v1/scenarios/xlm-payment/versions?limit=101"],
       ["/api/v1/scenarios/xlm-payment/versions?cursor=1.5"],
+      ["/api/v1/scenarios/xlm-payment/versions?cursor=0"],
+      ["/api/v1/scenarios/xlm-payment/versions?cursor=01"],
+      ["/api/v1/scenarios/xlm-payment/versions?cursor=2147483648"],
+      ["/api/v1/scenarios/xlm-payment/versions?cursor=9007199254740992"],
       ["/api/v1/scenarios/xlm-payment/versions?unknown=1"],
       ["/api/v1/scenarios/xlm-payment/versions/1.5"],
       ["/api/v1/scenarios/xlm-payment/versions/1e2"],
@@ -456,6 +646,8 @@ describe("Esure API", () => {
       for (const url of [
         "/api/v1/scenarios/xlm-payment/versions?limit=1",
         "/api/v1/scenarios/xlm-payment/versions?limit=100",
+        "/api/v1/scenarios/xlm-payment/versions?cursor=1",
+        "/api/v1/scenarios/xlm-payment/versions?cursor=2147483647",
         "/api/v1/scenarios/xlm-payment/versions/1",
         "/api/v1/scenarios/xlm-payment/versions/1/export?format=json",
       ]) {
@@ -507,7 +699,7 @@ describe("graceful shutdown", () => {
       const pendingDrain = new Promise<void>(() => {});
       const persistenceClose = vi.fn(async () => {});
       const app = {
-        runs: { drain: () => pendingDrain },
+        runs: { drain: () => pendingDrain, cancelActive: vi.fn() },
         close: async () => { await persistenceClose(); },
       };
       const closing = closeAfterDrain(app, 100);
@@ -520,5 +712,61 @@ describe("graceful shutdown", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("idempotency store � capacity and expiry via injected clock", () => {
+  it("rejects new keys once idempotencyMaxEntries is reached", async () => {
+    const app = createApp({
+      config: { ...config, idempotencyMaxEntries: 1, idempotencyRetentionMs: 86_400_000 },
+    });
+
+    // First keyed request fills the single-slot store.
+    const first = await app.inject({
+      method: "POST",
+      url: "/api/v1/runs",
+      headers: { "idempotency-key": "key-first" },
+      payload: { scenarioId: "xlm-payment" },
+    });
+    expect(first.statusCode).toBe(202);
+
+    // Second distinct key hits capacity.
+    const second = await app.inject({
+      method: "POST",
+      url: "/api/v1/runs",
+      headers: { "idempotency-key": "key-second" },
+      payload: { scenarioId: "xlm-payment" },
+    });
+    expect(second.statusCode).toBe(503);
+    expect(second.json().error.code).toBe("IDEMPOTENCY_CAPACITY");
+  });
+
+  it("allows key reuse after the retention window elapses", async () => {
+    let now = 0;
+    const app = createApp({
+      config: { ...config, idempotencyMaxEntries: 1, idempotencyRetentionMs: 1_000 },
+      clock: () => now,
+    });
+
+    // Insert an entry.
+    const first = await app.inject({
+      method: "POST",
+      url: "/api/v1/runs",
+      headers: { "idempotency-key": "reuse-key" },
+      payload: { scenarioId: "xlm-payment" },
+    });
+    expect(first.statusCode).toBe(202);
+
+    // At the retention boundary the old entry expires and frees the slot.
+    now = 1_000;
+
+    // The same key should now be treated as a new entry and occupy the slot.
+    const second = await app.inject({
+      method: "POST",
+      url: "/api/v1/runs",
+      headers: { "idempotency-key": "reuse-key" },
+      payload: { scenarioId: "xlm-payment" },
+    });
+    expect(second.statusCode).toBe(202);
   });
 });

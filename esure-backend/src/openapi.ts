@@ -1,4 +1,5 @@
 import { scenarioSchemaV1 } from "./scenario-schema.js";
+import { runReportSchemaV1 } from "./report-schema.js";
 
 const runRequestSchema = {
   type: "object",
@@ -31,7 +32,7 @@ export function openApiDocument() {
     servers: [{ url: "/" }],
     paths: {
       "/health": { get: { operationId: "getHealth", responses: { "200": { description: "Healthy" } } } },
-      "/ready": { get: { operationId: "getReadiness", responses: { "200": { description: "Ready" }, "503": { description: "Database unavailable" } } } },
+      "/ready": { get: { operationId: "getReadiness", description: "Pool saturation is true when waitingCount is above zero or when every configured pool slot is occupied with no idle client. Saturation clears when waitingCount returns to zero and an idle client is available.", responses: { "200": { description: "Ready" }, "503": { description: "Database unavailable" } } } },
       "/api/v1/scenarios": {
         get: {
           operationId: "listScenarios",
@@ -72,6 +73,26 @@ export function openApiDocument() {
           responses: {
             "200": {
               description: "Canonical v1 scenario schema",
+              content: { "application/json": { schema: { type: "object" } } },
+            },
+          },
+        },
+      },
+      "/api/v1/schemas/run-report-v1.json": {
+        get: {
+          operationId: "getRunReportSchemaV1",
+          summary: "Canonical run-report JSON Schema (v1)",
+          description: [
+            "Returns the machine-readable JSON Schema for exported run reports at schema version 1.",
+            "This schema is the authoritative contract used by validateRunReport() — there is no secondary copy.",
+            "Consumers may use this schema to validate downloaded reports offline.",
+            "Note: the schema enforces structural and enum constraints; additional ISO date-time checks",
+            "for createdAt, completedAt, expiresAt, and step timing fields are applied server-side",
+            "and are documented in the schema's property descriptions.",
+          ].join(" "),
+          responses: {
+            "200": {
+              description: "Canonical v1 run-report schema",
               content: { "application/json": { schema: { type: "object" } } },
             },
           },
@@ -129,21 +150,47 @@ export function openApiDocument() {
             "Active reports never include `expiresAt` — a running run has no terminal expiry to claim.",
             "`expiresAt` is a best-effort upper bound, not a guarantee: the in-memory run store may evict a",
             "terminal run earlier under capacity pressure, and no run state survives a process restart.",
+            "Supports conditional GET with `If-None-Match`; a matching report returns 304 without a body.",
+            "Responses include an ETag for the complete representation and `Cache-Control: no-cache`,",
+            "so active reports are revalidated rather than treated as immutable.",
           ].join(" "),
           parameters: [{ name: "runId", in: "path", required: true, schema: { type: "string", format: "uuid" } }],
-          responses: { "200": { description: "Run report" }, "404": { description: "Not found" } },
+          responses: {
+            "200": {
+              description: "Run report",
+              headers: {
+                "ETag": { schema: { type: "string" }, description: "Fingerprint of the complete run representation; changes when any report field changes." },
+                "Cache-Control": { schema: { type: "string" }, description: "no-cache requires revalidation before reuse, including for active reports." },
+              },
+            },
+            "304": { description: "Run report unchanged; no response body." },
+            "400": { description: "INVALID_REQUEST — runId is not a UUID" },
+            "404": { description: "Not found" },
+          },
         },
       },
       "/api/v1/runs/{runId}/report": {
         get: {
           operationId: "downloadRunReport",
-          description: "Final JSON report for a terminal run, including the same best-effort `expiresAt` retention hint as GET /api/v1/runs/{runId} (issue #76).",
+          description: "Final JSON report for a terminal run, including the same best-effort `expiresAt` retention hint and ETag revalidation behavior as GET /api/v1/runs/{runId}.",
           parameters: [{ name: "runId", in: "path", required: true, schema: { type: "string", format: "uuid" } }],
-          responses: { "200": { description: "Final JSON report" }, "409": { description: "Run incomplete" } },
+          responses: {
+            "200": {
+              description: "Final JSON report",
+              headers: {
+                "ETag": { schema: { type: "string" }, description: "Fingerprint of the complete report representation." },
+                "Cache-Control": { schema: { type: "string" }, description: "no-cache requires revalidation before reuse." },
+              },
+            },
+            "304": { description: "Report unchanged; no response body." },
+            "400": { description: "INVALID_REQUEST — runId is not a UUID" },
+            "409": { description: "Run incomplete" },
+            "404": { description: "Not found" },
+          },
         },
       },
     },
-    components: { schemas: { ScenarioV1: scenarioSchemaV1, CataloguedRunRequest: runRequestSchema } },
+    components: { schemas: { ScenarioV1: scenarioSchemaV1, RunReportV1: runReportSchemaV1, CataloguedRunRequest: runRequestSchema } },
   } as const;
 }
 

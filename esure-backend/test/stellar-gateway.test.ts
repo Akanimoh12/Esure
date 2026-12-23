@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { Account, Asset, Horizon, Transaction } from "@stellar/stellar-sdk";
+import { Account, Asset, AuthClawbackEnabledFlag, AuthRequiredFlag, Horizon, Transaction } from "@stellar/stellar-sdk";
 import type { ValidatedScenario } from "../src/domain.js";
 import { createScenarioRegistry } from "../src/scenarios.js";
 import {
@@ -8,11 +8,17 @@ import {
   canonicalDecimal,
   isExpectedMissingTrustlineError,
   matchesFailure,
+  minimumReserveStroops,
   normalizeStellarError,
   signalSleep,
   StellarTestnetGateway,
 } from "../src/stellar-gateway.js";
 import { SafeRunError } from "../src/errors.js";
+import {
+  ControllableClock,
+  createFakeSleep,
+  createSeededRandom,
+} from "./helpers/controllable-clock.js";
 
 
 
@@ -39,6 +45,40 @@ describe("balanceDeltaAssertion", () => {
 
   it("reports the actual delta when it differs", () => {
     expect(balanceDeltaAssertion("10", "14.5", "5", "ok")).toMatchObject({ status: "failed", actual: "4.5" });
+  });
+});
+
+describe("minimum reserve stroop arithmetic (#530)", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it("uses exact integer stroops at trustline and offer subentry boundaries", () => {
+    expect(minimumReserveStroops("5000000", 0)).toBe("10000000");
+    expect(minimumReserveStroops("5000000", 1)).toBe("15000000");
+    expect(minimumReserveStroops("5000000", 2)).toBe("20000000");
+    expect(minimumReserveStroops("999999999", 1000000)).toBe("1000001998999998");
+  });
+
+  it("checks Horizon subentry counts at each trustline and offer lifecycle checkpoint", async () => {
+    const counts = [1, 2, 1, 0];
+    vi.spyOn(Horizon.Server.prototype, "accounts").mockReturnValue({
+      accountId: () => ({ call: async () => ({ subentry_count: counts.shift()! }) }),
+    } as unknown as ReturnType<Horizon.Server["accounts"]>);
+    vi.spyOn(Horizon.Server.prototype, "loadAccount").mockImplementation(async (key) =>
+      Object.assign(new Account(key, "1"), { balances: [] }) as unknown as Awaited<ReturnType<Horizon.Server["loadAccount"]>>,
+    );
+    vi.spyOn(Horizon.Server.prototype, "fetchTimebounds").mockResolvedValue({ minTime: 0, maxTime: 2_000_000_000 });
+    vi.spyOn(Horizon.Server.prototype, "submitTransaction").mockImplementation(async () =>
+      ({ hash: "b".repeat(64), ledger: 400 }) as Horizon.HorizonApi.SubmitTransactionResponse,
+    );
+
+    const scenario = createScenarioRegistry().find("minimum-reserve-subentry-lifecycle")!;
+    scenario.accounts.forEach((account) => { account.fund = false; });
+    const result = await new StellarTestnetGateway("https://horizon.example", "https://friendbot.example").execute(scenario);
+    expect(result.assertions).toHaveLength(4);
+    expect(result.assertions.every((assertion) => assertion.status === "passed")).toBe(true);
+    expect(result.assertions.map((assertion) => (assertion.actual as Record<string, unknown>).minimumReserveStroops)).toEqual([
+      "15000000", "20000000", "15000000", "10000000",
+    ]);
   });
 });
 
@@ -89,6 +129,37 @@ describe("Stellar result-code normalization", () => {
   });
 });
 
+describe("stale sequence scenario", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it("reports tx_bad_seq for the competing submission and confirms only one ledger operation", async () => {
+    let submissions = 0;
+    vi.spyOn(Horizon.Server.prototype, "loadAccount").mockImplementation(async (key) =>
+      // Both transactions are deliberately built against the same sequence.
+      Object.assign(new Account(key, "1"), { balances: [] }) as unknown as Awaited<ReturnType<Horizon.Server["loadAccount"]>>,
+    );
+    vi.spyOn(Horizon.Server.prototype, "fetchTimebounds").mockResolvedValue({ minTime: 0, maxTime: 2_000_000_000 });
+    vi.spyOn(Horizon.Server.prototype, "submitTransaction").mockImplementation(async () => {
+      submissions += 1;
+      if (submissions === 1) return { hash: "a".repeat(64), ledger: 101 } as Horizon.HorizonApi.SubmitTransactionResponse;
+      throw horizonError("tx_bad_seq", []);
+    });
+
+    const scenario = createScenarioRegistry().find("stale-sequence-after-competing-submission");
+    expect(scenario).toBeDefined();
+    const result = await new StellarTestnetGateway("https://horizon.example", "https://friendbot.example", { horizonRetry: { maxRetries: 0 } }).execute(scenario!);
+
+    expect(submissions).toBe(2); // one accepted operation and one rejected attempt
+    expect(result.steps).toMatchObject([
+      { id: "first-payment", status: "passed", transactionHash: "a".repeat(64), ledger: 101 },
+      { id: "stale-payment", status: "failed", stellarTransactionCode: "tx_bad_seq" },
+    ]);
+    expect(result.steps[1]).not.toHaveProperty("transactionHash");
+    expect(result.assertions.every((assertion) => assertion.status === "passed")).toBe(true);
+    expect(JSON.stringify(result)).not.toContain("result_xdr");
+  });
+});
+
 function horizonError(transaction: string, operations: string[], privateDetail = "removed") {
   return {
     response: {
@@ -119,6 +190,19 @@ describe("Friendbot retry delay calculation", () => {
     random: () => 1,
   };
 
+  it("uses the seeded PRNG helper for deterministic jitter", () => {
+    const seeded = createSeededRandom(42);
+    const first = seeded();
+    const second = seeded();
+    expect(first).toBeGreaterThanOrEqual(0);
+    expect(first).toBeLessThan(1);
+    expect(second).toBeGreaterThanOrEqual(0);
+    expect(second).toBeLessThan(1);
+    // Re-seeding with the same value reproduces the same sequence.
+    const replay = createSeededRandom(42);
+    expect([replay(), replay()]).toEqual([first, second]);
+  });
+
   it("calculates exponential backoff", () => {
     expect(calculateRetryDelay(1, deterministicConfig)).toBe(1_000);
     expect(calculateRetryDelay(2, deterministicConfig)).toBe(2_000);
@@ -137,6 +221,58 @@ describe("Friendbot retry delay calculation", () => {
 
     const zeroJitter = { ...deterministicConfig, random: () => 0 };
     expect(calculateRetryDelay(1, zeroJitter)).toBe(0);
+  });
+});
+
+describe("ControllableClock", () => {
+  it("advances monotonic and ISO time deterministically", () => {
+    const clock = new ControllableClock(1_000);
+    expect(clock.monotonicNow()).toBe(1_000);
+    clock.advance(250);
+    expect(clock.monotonicNow()).toBe(1_250);
+    expect(clock.isoNow()).toBe(new Date(1_250).toISOString());
+    clock.set(5_000);
+    expect(clock.monotonicNow()).toBe(5_000);
+    expect(clock.isoNow()).toBe(new Date(5_000).toISOString());
+  });
+});
+
+describe("createFakeSleep", () => {
+  it("records requested delays and resolves only when advanced", async () => {
+    const clock = new ControllableClock();
+    const sleep = createFakeSleep(clock);
+    let resolved = false;
+    const promise = sleep(500).then(() => {
+      resolved = true;
+    });
+    expect(sleep.delays).toEqual([500]);
+    expect(resolved).toBe(false);
+    clock.advance(499);
+    await Promise.resolve();
+    expect(resolved).toBe(false);
+    clock.advance(1);
+    await promise;
+    expect(resolved).toBe(true);
+  });
+
+  it("rejects with the abort reason when the signal aborts during backoff", async () => {
+    const clock = new ControllableClock();
+    const sleep = createFakeSleep(clock);
+    const controller = new AbortController();
+    const promise = sleep(1_000, controller.signal);
+    const reason = new Error("Run aborted by client");
+    controller.abort(reason);
+    await expect(promise).rejects.toBe(reason);
+    expect(sleep.delays).toEqual([1_000]);
+  });
+
+  it("rejects immediately when the signal is already aborted", async () => {
+    const clock = new ControllableClock();
+    const sleep = createFakeSleep(clock);
+    const controller = new AbortController();
+    const reason = new Error("pre-aborted");
+    controller.abort(reason);
+    await expect(sleep(1_000, controller.signal)).rejects.toBe(reason);
   });
 });
 
@@ -370,17 +506,21 @@ describe("StellarTestnetGateway Friendbot bounded retry", () => {
       const loadAccount = vi.spyOn(Horizon.Server.prototype, "loadAccount")
         .mockRejectedValueOnce(horizonResponseError(status))
         .mockImplementation(async (publicKey) => mockAccount(publicKey));
-      const sleep = vi.fn(async (_ms: number) => {});
+      const clock = new ControllableClock();
+      const sleep = createFakeSleep(clock);
       const gateway = new StellarTestnetGateway("https://horizon.example", "https://friendbot.example", {
         horizonRetry: { random: () => 1 },
         sleep,
       });
 
-      const result = await gateway.execute(accountScenario);
+      const promise = gateway.execute(accountScenario);
+      await vi.advanceTimersByTimeAsync(0);
+      clock.advance(1_000);
+      const result = await promise;
 
       expect(result.assertions[0]).toMatchObject({ type: "accountExists", status: "passed" });
       expect(loadAccount).toHaveBeenCalledTimes(2);
-      expect(sleep).toHaveBeenCalledExactlyOnceWith(1_000);
+      expect(sleep.delays).toEqual([1_000]);
     });
 
     it("retries transaction submission after 503 and returns success", async () => {
@@ -414,7 +554,7 @@ describe("StellarTestnetGateway Friendbot bounded retry", () => {
       expect(result.steps[0]).toMatchObject({ id: "payment", status: "passed", transactionHash: "transaction-hash" });
       expect(loadAccount).toHaveBeenCalledTimes(1);
       expect(submitTransaction).toHaveBeenCalledTimes(2);
-      expect(sleep).toHaveBeenCalledExactlyOnceWith(1_000);
+      expect(sleep).toHaveBeenCalledExactlyOnceWith(1_000, undefined);
     });
 
     it("does not retry 400 client errors", async () => {
@@ -434,13 +574,22 @@ describe("StellarTestnetGateway Friendbot bounded retry", () => {
     it("retries timeout errors and reports exhaustion after three retries", async () => {
       const timeoutError = Object.assign(new Error("request timed out"), { code: "ETIMEDOUT" });
       const loadAccount = vi.spyOn(Horizon.Server.prototype, "loadAccount").mockRejectedValue(timeoutError);
-      const sleep = vi.fn(async (_ms: number) => {});
+      const clock = new ControllableClock();
+      const sleep = createFakeSleep(clock);
       const gateway = new StellarTestnetGateway("https://horizon.example", "https://friendbot.example", {
         horizonRetry: { random: () => 1 },
         sleep,
       });
 
-      await expect(gateway.execute(accountScenario)).rejects.toMatchObject({
+      const promise = gateway.execute(accountScenario).catch((err: unknown) => err);
+      // Advance through each backoff window in turn.
+      for (const delay of [1_000, 2_000, 4_000]) {
+        await vi.advanceTimersByTimeAsync(0);
+        clock.advance(delay);
+      }
+      const error = await promise;
+
+      expect(error).toMatchObject({
         name: "SafeRunError",
         report: {
           code: "HORIZON_UNAVAILABLE",
@@ -450,7 +599,7 @@ describe("StellarTestnetGateway Friendbot bounded retry", () => {
         },
       });
       expect(loadAccount).toHaveBeenCalledTimes(4);
-      expect(sleep.mock.calls.map(([delay]) => delay)).toEqual([1_000, 2_000, 4_000]);
+      expect(sleep.delays).toEqual([1_000, 2_000, 4_000]);
     });
 
     it("reports a service-specific timeout when Horizon transaction submission times out", async () => {
@@ -699,11 +848,14 @@ describe("StellarTestnetGateway Friendbot bounded retry", () => {
       .fn<typeof fetch>()
       .mockResolvedValueOnce(new Response(null, { status: 429 }));
 
+    const clock = new ControllableClock();
+    const sleep = createFakeSleep(clock);
     const gateway = new StellarTestnetGateway(
       "https://horizon-testnet.stellar.org",
       "https://friendbot.stellar.org",
       {
         fetch: fetchMock,
+        sleep,
         friendbotRetry: {
           maxAttempts: 3,
           baseDelayMs: 1_000,
@@ -713,9 +865,13 @@ describe("StellarTestnetGateway Friendbot bounded retry", () => {
     );
 
     const promise = gateway.fundAccount(publicKey, controller.signal);
-    // Abort before the backoff timer elapses
-    controller.abort(new Error("Run aborted by client"));
-    await expect(promise).rejects.toThrow("Run aborted by client");
+    // Let the first request settle and the backoff sleep begin.
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sleep.delays).toEqual([1_000]);
+    // Abort inside the backoff window without advancing the clock.
+    const reason = new Error("Run aborted by client");
+    controller.abort(reason);
+    await expect(promise).rejects.toBe(reason);
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
@@ -778,6 +934,77 @@ describe("StellarTestnetGateway Friendbot bounded retry", () => {
     expect(result.steps[0]).toHaveProperty("startedAt");
     expect(result.steps[0]).toHaveProperty("completedAt");
     expect(result.steps[0]?.durationMs).toBeGreaterThanOrEqual(0);
+  });
+
+  it("limits simultaneous Friendbot requests per run", async () => {
+    let active = 0;
+    let peak = 0;
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async () => {
+      active += 1;
+      peak = Math.max(peak, active);
+      await Promise.resolve();
+      active -= 1;
+      return new Response(null, { status: 200 });
+    });
+    const gateway = new StellarTestnetGateway(
+      "https://horizon-testnet.stellar.org",
+      "https://friendbot.stellar.org",
+      { fetch: fetchMock, maxConcurrentFriendbotRequests: 2 },
+    );
+    const scenario: ValidatedScenario = {
+      schemaVersion: 1,
+      id: "funding-concurrency-scenario",
+      version: 1,
+      name: "Funding concurrency scenario",
+      description: "Verifies a per-run Friendbot request limit",
+      network: "testnet",
+      contentHash: "sha256:concurrency",
+      accounts: ["alice", "bob", "carol", "dave"].map((id) => ({ id, generate: true as const, fund: true })),
+      assets: [{ id: "xlm", type: "native" }],
+      steps: [],
+      assertions: [],
+    };
+
+    const result = await gateway.execute(scenario);
+
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    expect(peak).toBe(2);
+    expect(result.steps.at(0)?.status).toBe("passed");
+  });
+
+  it("cancels active funding and stops dequeuing when a Friendbot request fails", async () => {
+    let calls = 0;
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation((_input, init) => {
+      calls += 1;
+      if (calls === 1) return Promise.resolve(new Response(null, { status: 400 }));
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), { once: true });
+      });
+    });
+    const gateway = new StellarTestnetGateway(
+      "https://horizon-testnet.stellar.org",
+      "https://friendbot.stellar.org",
+      { fetch: fetchMock, maxConcurrentFriendbotRequests: 2, friendbotRetry: { maxAttempts: 1 } },
+    );
+    const scenario: ValidatedScenario = {
+      schemaVersion: 1,
+      id: "funding-failure-scenario",
+      version: 1,
+      name: "Funding failure scenario",
+      description: "Verifies a funding failure stops the queue",
+      network: "testnet",
+      contentHash: "sha256:funding-failure",
+      accounts: ["alice", "bob", "carol"].map((id) => ({ id, generate: true as const, fund: true })),
+      assets: [{ id: "xlm", type: "native" }],
+      steps: [],
+      assertions: [],
+    };
+
+    const error = await gateway.execute(scenario).catch((cause: unknown) => cause);
+
+    expect(calls).toBe(2);
+    expect(error).toBeInstanceOf(SafeRunError);
+    expect((error as SafeRunError).report.code).toBe("FRIENDBOT_UNAVAILABLE");
   });
 
   it("fails the funding step and throws sanitized error when retries are exhausted during execution", async () => {
@@ -970,14 +1197,16 @@ describe("StellarTestnetGateway Friendbot bounded retry", () => {
 
     it("records start/completion timestamps and monotonic duration for a successful step", async () => {
       const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 200 }));
-      let monotonic = 1_000;
-      const clock = {
-        monotonicNow: () => { monotonic += 50; return monotonic; },
-        isoNow: () => new Date(monotonic).toISOString(),
-      };
+      const clock = new ControllableClock(1_000);
       const gateway = new StellarTestnetGateway("https://horizon-testnet.stellar.org", "https://friendbot.stellar.org", {
         fetch: fetchMock,
-        clock,
+        clock: {
+          monotonicNow: () => {
+            clock.advance(50);
+            return clock.monotonicNow();
+          },
+          isoNow: () => clock.isoNow(),
+        },
       });
 
       const result = await gateway.execute(fundingScenarioFor("timing-success-scenario"));
@@ -1007,15 +1236,19 @@ describe("StellarTestnetGateway Friendbot bounded retry", () => {
 
     it("records timing for a step that times out, without waiting for a real delay", async () => {
       vi.useFakeTimers();
-      let monotonic = 0;
-      const clock = {
-        monotonicNow: () => { monotonic += 10; return monotonic; },
-        isoNow: () => new Date(monotonic).toISOString(),
-      };
+      const clock = new ControllableClock();
       const neverResolves = () => new Promise<never>(() => {});
       vi.spyOn(Horizon.Server.prototype, "loadAccount").mockImplementation(neverResolves as never);
 
-      const gateway = new StellarTestnetGateway("https://horizon-testnet.stellar.org", "https://friendbot.stellar.org", { clock });
+      const gateway = new StellarTestnetGateway("https://horizon-testnet.stellar.org", "https://friendbot.stellar.org", {
+        clock: {
+          monotonicNow: () => {
+            clock.advance(10);
+            return clock.monotonicNow();
+          },
+          isoNow: () => clock.isoNow(),
+        },
+      });
       const scenario: ValidatedScenario = {
         schemaVersion: 1,
         id: "timing-timeout-scenario",
@@ -1272,6 +1505,222 @@ describe("Issue #94 — trustlineLimitEquals assertion", () => {
     const { assertions } = await new StellarTestnetGateway("https://horizon.example", "https://friendbot.example").execute(trustlineLimitScenario("500"));
     expect(assertions[0]).toMatchObject({ type: "trustlineLimitEquals", status: "failed", expected: "500", actual: null });
     expect(assertions[0]!.message).toContain("does not exist");
+  });
+});
+
+// Issues #289/#290/#293 — expected-failure path-payment fixtures
+describe("expected-failure path-payment fixtures", () => {
+  beforeEach(() => vi.useRealTimers());
+  afterEach(() => vi.restoreAllMocks());
+
+  const fixtureIds = [
+    "path-payment-strict-send-below-dest-min",
+    "path-payment-sendmax-exceeded",
+    "path-payment-no-liquidity",
+    "path-payment-trustline-limit-exceeded",
+  ] as const;
+
+  function fixture(id: (typeof fixtureIds)[number]): ValidatedScenario {
+    const scenario = createScenarioRegistry().find(id);
+    expect(scenario, `fixture ${id} should be registered`).toBeDefined();
+    return scenario!;
+  }
+
+  function issuedRow(issuer: string | undefined, code: string, balance: string, extra: Record<string, unknown> = {}) {
+    return { asset_type: "credit_alphanum4", asset_code: code, asset_issuer: issuer ?? "issuer", balance, limit: "1000", authorized: true, ...extra };
+  }
+
+  function nativeRow(balance: string) {
+    return { asset_type: "native", balance };
+  }
+
+  interface PathHarnessOptions {
+    failure: { transaction: string; operations: string[] };
+    /** Destination-asset code asserted for the recipient row. */
+    destCode: string;
+    /** Optional trustline limit reported for the recipient row. */
+    recipientLimit?: string;
+    /** Issued rows served to the market-maker account: [code, balance, extra?]. */
+    marketMakerRows?: Array<[string, string, Record<string, unknown>?]>;
+    /** Issued rows served to the recipient account. */
+    recipientRows?: Array<[string, string, Record<string, unknown>?]>;
+  }
+
+  /**
+   * Deterministic harness: submits are inspected to learn the generated
+   * issuer/market-maker/recipient public keys, path-payment submissions fail
+   * with the exact declared codes, and Horizon account lookups serve issued
+   * balance rows for exactly those keys. A no-op Friendbot fetch mock
+   * prevents real network calls during account funding.
+   */
+  function setupExpectedFailure(scenario: ValidatedScenario, options: PathHarnessOptions) {
+    let issuerKey: string | undefined;
+    let marketMakerKey: string | undefined;
+    let recipientKey: string | undefined;
+    // Mock Friendbot so funding steps don't reach the network.
+    const fetchMock = vi.fn<typeof globalThis.fetch>().mockResolvedValue(new Response(null, { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+    vi.spyOn(Horizon.Server.prototype, "fetchTimebounds").mockResolvedValue({ minTime: 0, maxTime: 2_000_000_000 });
+    vi.spyOn(Horizon.Server.prototype, "loadAccount").mockImplementation(async (key) => {
+      const balances = key === marketMakerKey
+        ? (options.marketMakerRows ?? []).map(([code, balance, extra]) => issuedRow(issuerKey, code, balance, extra))
+        : key === recipientKey
+          ? (options.recipientRows ?? [[options.destCode, "0", options.recipientLimit ? { limit: options.recipientLimit } : {}]]).map(([code, balance, extra]) => issuedRow(issuerKey, code, balance, extra))
+          : [];
+      return Object.assign(new Account(key, "1"), { balances }) as unknown as Awaited<ReturnType<Horizon.Server["loadAccount"]>>;
+    });
+    vi.spyOn(Horizon.Server.prototype, "submitTransaction").mockImplementation(async (transaction) => {
+      for (const operation of transaction.operations) {
+        if (operation.type === "changeTrust" && operation.line instanceof Asset) issuerKey ??= operation.line.getIssuer();
+        if (operation.type === "payment" && operation.asset instanceof Asset) {
+          issuerKey ??= operation.asset.getIssuer();
+          recipientKey ??= operation.destination;
+        }
+        if (operation.type === "manageSellOffer") {
+          marketMakerKey = transaction.source;
+          for (const asset of [operation.selling, operation.buying]) if (asset instanceof Asset) issuerKey ??= asset.getIssuer();
+        }
+        if (operation.type === "pathPaymentStrictReceive" || operation.type === "pathPaymentStrictSend") {
+          recipientKey = operation.destination;
+          if (operation.destAsset instanceof Asset) issuerKey ??= operation.destAsset.getIssuer();
+          throw horizonError(options.failure.transaction, options.failure.operations);
+        }
+      }
+      return { hash: "a".repeat(64), ledger: 100 } as Horizon.HorizonApi.SubmitTransactionResponse;
+    });
+  }
+
+  function expectAtomicFailure(execution: Awaited<ReturnType<StellarTestnetGateway["execute"]>>, stepType: "pathPaymentStrictSend" | "pathPaymentStrictReceive", codes: string[]) {
+    const pathStep = execution.steps.find((step) => step.type === stepType)!;
+    expect(pathStep).toMatchObject({ status: "passed", stellarTransactionCode: "tx_failed", stellarOperationCodes: codes });
+    expect(pathStep.message).toContain("as expected");
+    const failedWith = execution.assertions.find((assertion) => assertion.type === "stepFailedWith")!;
+    expect(failedWith).toMatchObject({ status: "passed", expected: `tx_failed/${codes[0]}`, actual: `tx_failed/${codes[0]}` });
+    const recipientBalance = execution.assertions.find((assertion) => assertion.type === "balanceEquals" && assertion.account === "recipient");
+    expect(recipientBalance).toMatchObject({ status: "passed", expected: "0", actual: "0" });
+    expect(execution.assertions.every((assertion) => assertion.status === "passed")).toBe(true);
+  }
+
+  it("fails strict-send below destMin with op_under_dest_min and unchanged issued balances", async () => {
+    const scenario = fixture("path-payment-strict-send-below-dest-min");
+    setupExpectedFailure(scenario, {
+      failure: { transaction: "tx_failed", operations: ["op_under_dest_min"] },
+      destCode: "USDC",
+      marketMakerRows: [["USDC", "100"], ["EUR", "100"]],
+    });
+
+    const execution = await new StellarTestnetGateway("https://horizon.example", "https://friendbot.example").execute(scenario);
+
+    expectAtomicFailure(execution, "pathPaymentStrictSend", ["op_under_dest_min"]);
+    const marketMakerUsdc = execution.assertions.find((assertion) => assertion.type === "balanceEquals" && assertion.account === "market-maker" && assertion.asset === "usdc");
+    const marketMakerEur = execution.assertions.find((assertion) => assertion.type === "balanceEquals" && assertion.account === "market-maker" && assertion.asset === "eur");
+    expect(marketMakerUsdc).toMatchObject({ status: "passed", expected: "100", actual: "100" });
+    expect(marketMakerEur).toMatchObject({ status: "passed", expected: "100", actual: "100" });
+  });
+
+  it("rejects a strict-receive route whose required source amount exceeds sendMax", async () => {
+    const scenario = fixture("path-payment-sendmax-exceeded");
+    setupExpectedFailure(scenario, {
+      failure: { transaction: "tx_failed", operations: ["op_too_few_offers"] },
+      destCode: "USDC",
+      marketMakerRows: [["USDC", "100"], ["EUR", "100"]],
+    });
+
+    const execution = await new StellarTestnetGateway("https://horizon.example", "https://friendbot.example").execute(scenario);
+
+    expectAtomicFailure(execution, "pathPaymentStrictReceive", ["op_too_few_offers"]);
+    const marketMakerUsdc = execution.assertions.find((assertion) => assertion.type === "balanceEquals" && assertion.account === "market-maker" && assertion.asset === "usdc");
+    expect(marketMakerUsdc).toMatchObject({ status: "passed", expected: "100", actual: "100" });
+  });
+
+  it("fails path payment with no liquidity and continues past the expected failure", async () => {
+    const scenario = fixture("path-payment-no-liquidity");
+    setupExpectedFailure(scenario, {
+      failure: { transaction: "tx_failed", operations: ["op_no_issuer"] },
+      destCode: "USDC",
+      recipientLimit: "1000",
+    });
+
+    const execution = await new StellarTestnetGateway("https://horizon.example", "https://friendbot.example").execute(scenario);
+
+    expectAtomicFailure(execution, "pathPaymentStrictReceive", ["op_no_issuer"]);
+    expect(execution.assertions.find((assertion) => assertion.type === "trustlineExists")).toMatchObject({ status: "passed", expected: true, actual: true });
+  });
+
+  it("fails path payment exceeding the destination trustline limit with op_line_full", async () => {
+    const scenario = fixture("path-payment-trustline-limit-exceeded");
+    setupExpectedFailure(scenario, {
+      failure: { transaction: "tx_failed", operations: ["op_line_full"] },
+      destCode: "USDC",
+      recipientLimit: "1",
+      marketMakerRows: [["USDC", "100"], ["EUR", "100"]],
+    });
+
+    const execution = await new StellarTestnetGateway("https://horizon.example", "https://friendbot.example").execute(scenario);
+
+    expectAtomicFailure(execution, "pathPaymentStrictReceive", ["op_line_full"]);
+    expect(execution.assertions.find((assertion) => assertion.type === "trustlineLimitEquals")).toMatchObject({ status: "passed", expected: "1", actual: "1" });
+  });
+});
+
+// Own-offer crossing fixture: schema-level and category validation.
+// Full execution is covered by the debug-gateway script and testnet-smoke.test.ts.
+describe("offer self-crossing fixture", () => {
+  it("declares the correct step sequence and expected-failure assertions", () => {
+    const scenario = createScenarioRegistry().find("offer-self-crossing")!;
+    expect(scenario).toBeDefined();
+    expect(scenario.steps.map((s) => s.type)).toEqual([
+      "changeTrust", "changeTrust", "payment", "manageSellOffer",
+      "pathPaymentStrictReceive", "pathPaymentStrictReceive",
+    ]);
+    const selfCrossStep = scenario.steps.find((s) => s.id === "market-maker-crosses-own-offer");
+    expect(selfCrossStep).toMatchObject({ type: "pathPaymentStrictReceive", from: "market-maker", to: "market-maker", path: [] });
+    const failedWith = scenario.assertions.find((a) => a.type === "stepFailedWith" && a.step === "market-maker-crosses-own-offer");
+    expect(failedWith).toMatchObject({ transactionCode: "tx_failed", operationCodes: ["op_too_few_offers"] });
+    const mmBalance = scenario.assertions.find((a) => a.type === "balanceEquals" && a.account === "market-maker" && a.asset === "eur");
+    expect(mmBalance).toMatchObject({ amount: "45" });
+    const recipientBalance = scenario.assertions.find((a) => a.type === "balanceEquals" && a.account === "recipient" && a.asset === "eur");
+    expect(recipientBalance).toMatchObject({ amount: "5" });
+    const mmXlmDelta = scenario.assertions.find((a) => a.type === "balanceChangedBy" && a.account === "market-maker" && a.asset === "xlm");
+    expect(mmXlmDelta).toMatchObject({ amount: "5" });
+    const senderCross = scenario.assertions.find((a) => a.type === "stepSucceeded" && a.step === "sender-crosses-market-maker-offer");
+    expect(senderCross).toBeDefined();
+    expect(scenario.assertions.filter((a) => a.type === "stepFailedWith")).toHaveLength(1);
+  });
+});
+
+// Issuer authorization and clawback fixture: schema-level and step-type validation.
+// Full execution is covered by testnet-smoke.test.ts.
+describe("issuer authorization and clawback fixture", () => {
+  it("declares the correct operation sequence, flag values, and authorization assertions", () => {
+    const scenario = createScenarioRegistry().find("authorized-trustline-clawback")!;
+    expect(scenario).toBeDefined();
+    expect(scenario.steps.map((s) => s.type)).toEqual([
+      "setIssuerFlags", "changeTrust", "changeTrust", "payment", "setTrustlineAuthorization",
+      "payment", "clawback", "setTrustlineAuthorization", "payment",
+    ]);
+
+    const flagStep = scenario.steps.find((s) => s.type === "setIssuerFlags");
+    expect(flagStep?.type === "setIssuerFlags" && flagStep.authRequired).toBe(true);
+    expect(flagStep?.type === "setIssuerFlags" && flagStep.clawbackEnabled).toBe(true);
+
+    const authStep = scenario.steps.find((s) => s.type === "setTrustlineAuthorization" && s.authorized === true);
+    expect(authStep).toBeDefined();
+    const revokeStep = scenario.steps.find((s) => s.type === "setTrustlineAuthorization" && s.authorized === false);
+    expect(revokeStep).toBeDefined();
+
+    const clawbackStep = scenario.steps.find((s) => s.type === "clawback");
+    expect(clawbackStep?.type === "clawback" && clawbackStep.amount).toBe("4");
+
+    expect(scenario.assertions.filter((a) => a.type === "stepFailedWith").map((a) => a.operationCodes))
+      .toEqual([["op_not_authorized"], ["op_src_not_authorized"]]);
+
+    const authAssertions = scenario.assertions.filter((a) => a.type === "trustlineAuthorized");
+    expect(authAssertions).toHaveLength(2);
+    expect(authAssertions.every((a) => a.type === "trustlineAuthorized" && a.authorized === false)).toBe(true);
+
+    const balanceAssertion = scenario.assertions.find((a) => a.type === "balanceEquals");
+    expect(balanceAssertion).toMatchObject({ account: "holder", asset: "claw-asset", amount: "6" });
   });
 });
 

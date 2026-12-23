@@ -40,6 +40,28 @@ export class RunCapacityError extends SafeRunError {
   }
 }
 
+/**
+ * Thrown when a run-start is rejected because the service is draining
+ * (graceful shutdown in progress).  Distinct from RunCapacityError so that
+ * callers can tell a temporary capacity limit from a permanent drain — the
+ * latter warrants a longer Retry-After and a different error code.
+ * Issue #223.
+ */
+export class RunDrainingError extends SafeRunError {
+  constructor() {
+    super({ code: "SERVER_DRAINING", message: "The server is shutting down. No new runs are accepted.", category: "capacity", retryable: true });
+    this.name = "RunDrainingError";
+  }
+}
+
+/**
+ * Only these failures prove no run was admitted. Post-admission failures must
+ * remain attached to the key for replay, even when their reports are retryable.
+ */
+export function isRetrySafeRunStartError(error: unknown): boolean {
+  return error instanceof RunCapacityError || error instanceof RunDrainingError;
+}
+
 export class StepTimeoutError extends SafeRunError {
   constructor(stepId: string, timeoutMs: number) {
     super({
@@ -62,6 +84,18 @@ export class RunTimeoutError extends SafeRunError {
       retryable: true,
     });
     this.name = "RunTimeoutError";
+  }
+}
+
+export class OptimisticConcurrencyError extends SafeRunError {
+  constructor(runId: string) {
+    super({
+      code: "OPTIMISTIC_CONCURRENCY_CONFLICT",
+      message: `Run ${runId} was modified by another writer; the update was rejected.`,
+      category: "internal",
+      retryable: true,
+    });
+    this.name = "OptimisticConcurrencyError";
   }
 }
 

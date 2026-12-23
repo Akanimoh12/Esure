@@ -7,33 +7,51 @@ import { MAX_FAVORITES, parseFavoriteIds } from "@/lib/favorites";
 
 const terminalStatuses = new Set(["passed", "failed"]);
 
-export type ScenarioFilter = "all" | "xlm" | "issued-asset" | "expected-failure";
-export type SortOrder = "name-asc" | "name-desc" | "id-asc";
-export type ReportFilter = "all" | "failed";
+interface RecentRunEntry { id: string; scenarioId: string; timestamp: number; }
 
-const FAVORITES_STORAGE_KEY = "esure:favorite-scenarios";
+function getRecentRuns(): RecentRunEntry[] {
+  try {
+    return parseFavoriteIds(localStorage.getItem(FAVORITES_STORAGE_KEY));
+  } catch {
+    return [];
+  }
+}
+
+function saveRecentRun(entry: RecentRunEntry): void {
+  try {
+    const existing = getRecentRuns().filter((r) => r.id !== entry.id);
+    const updated = [entry, ...existing].slice(0, RECENT_RUNS_MAX);
+    localStorage.setItem(RECENT_RUNS_STORAGE_KEY, JSON.stringify(updated));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function clearRecentRuns(): void {
+  try { localStorage.removeItem(RECENT_RUNS_STORAGE_KEY); } catch { /* ignore */ }
+}
 
 function getFavorites(): Set<string> {
   try {
-    return parseFavoriteIds(localStorage.getItem(FAVORITES_STORAGE_KEY));
+    const stored = localStorage.getItem(FAVORITES_STORAGE_KEY);
+    return new Set(stored ? JSON.parse(stored) : []);
   } catch {
     return new Set();
   }
 }
 
-function saveFavorites(favorites: Set<string>): void {
-  try {
-    localStorage.setItem(FAVORITES_STORAGE_KEY, JSON.stringify(Array.from(favorites)));
-  } catch {
-    // ignore storage errors
-  }
-}
+export type ScenarioFilter = "all" | "xlm" | "issued-asset" | "expected-failure" | "favorites";
+export type ReportFilter = "all" | "failed";
+export type SortOrder = "name-asc" | "name-desc" | "id-asc";
+
+export const TERMINAL_STATUSES: Set<RunReport["status"]> = new Set(["passed", "failed"]);
 
 export const FILTER_OPTIONS: { key: ScenarioFilter; label: string }[] = [
   { key: "all", label: "All" },
   { key: "xlm", label: "XLM" },
   { key: "issued-asset", label: "Issued Asset" },
   { key: "expected-failure", label: "Expected Failure" },
+  { key: "favorites", label: "Favorites" },
 ];
 
 
@@ -48,12 +66,13 @@ export const SORT_OPTIONS: { key: SortOrder; label: string }[] = [
   { key: "id-asc", label: "ID A–Z" },
 ];
 
-export function filterScenario(scenario: ScenarioSummary, filter: ScenarioFilter): boolean {
+export function filterScenario(scenario: ScenarioSummary, filter: ScenarioFilter, favoriteIds: Set<string> = new Set()): boolean {
   if (filter === "all") return true;
   const text = `${scenario.id} ${scenario.name} ${scenario.description}`.toLowerCase();
   if (filter === "xlm") return text.includes("xlm");
   if (filter === "issued-asset") return text.includes("issued") || text.includes("testusd") || scenario.id === "issued-asset-payment";
   if (filter === "expected-failure") return text.includes("fail") || text.includes("missing-trustline") || scenario.id === "missing-trustline";
+  if (filter === "favorites") return favoriteIds.has(scenario.id);
   return true;
 }
 
@@ -93,6 +112,7 @@ function parseCategory(value: string | null): ScenarioFilter {
 
 export function Dashboard() {
   const [scenarios, setScenarios] = useState<ScenarioSummary[]>([]);
+  const [favoritesLoaded, setFavoritesLoaded] = useState(false);
   const [selectedId, setSelectedId] = useState<string>("");
   const [run, setRun] = useState<RunReport | null>(null);
   const [reportFilter, setReportFilter] = useState<ReportFilter>("all");
@@ -103,6 +123,7 @@ export function Dashboard() {
   const [pollingError, setPollingError] = useState<string | null>(null);
   const [consecutiveFailures, setConsecutiveFailures] = useState(0);
   const [isOffline, setIsOffline] = useState(false);
+  const [isBrowserOffline, setIsBrowserOffline] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<"report" | "compare">("report");
   // #32 — Scenario preview panel
@@ -112,6 +133,9 @@ export function Dashboard() {
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [previewDownloadError, setPreviewDownloadError] = useState<string | null>(null);
   const previewAbortRef = useRef<AbortController | null>(null);
+  // #198 — Scenario definition download
+  const [defDownloading, setDefDownloading] = useState(false);
+  const [defDownloadError, setDefDownloadError] = useState<string | null>(null);
 
   // #39 — Rate-limit countdown (seconds remaining before retry is allowed)
   const [rateLimitCountdown, setRateLimitCountdown] = useState<number | null>(null);
@@ -120,6 +144,8 @@ export function Dashboard() {
   // #42 — ARIA live region: tracks last announcement to deduplicate
   const [liveAnnouncement, setLiveAnnouncement] = useState<string>("");
   const lastAnnouncedRef = useRef<string>("");
+  const prevCatalogueErrorRef = useRef<string | null>(null);
+  const prevPollingErrorRef = useRef<string | null>(null);
 
   // Search state — preserved while a run is in progress (#29)
   const [searchQuery, setSearchQuery] = useState<string>("");
@@ -129,6 +155,10 @@ export function Dashboard() {
 
   // Favorites state (#154)
   const [favorites, setFavorites] = useState<Set<string>>(() => getFavorites());
+  // Recent runs state (#201)
+  const [recentRuns, setRecentRuns] = useState<RecentRunEntry[]>(() => getRecentRuns());
+  const reconnectedRef = useRef(false);
+  const browserOfflineRef = useRef(false);
 
   const [bulkExportIds, setBulkExportIds] = useState<Set<string>>(() => new Set());
   const [exportingScenarios, setExportingScenarios] = useState(false);
@@ -142,10 +172,34 @@ export function Dashboard() {
   const searchParams = useSearchParams();
   const runIdParam = searchParams?.get("runId");
 
+  useEffect(() => {
+    function handleOffline() {
+      browserOfflineRef.current = true;
+      setIsBrowserOffline(true);
+    }
+
+    function handleOnline() {
+      if (browserOfflineRef.current) reconnectedRef.current = true;
+      browserOfflineRef.current = false;
+      setIsBrowserOffline(false);
+    }
+
+    browserOfflineRef.current = !navigator.onLine;
+    setIsBrowserOffline(browserOfflineRef.current);
+    window.addEventListener("offline", handleOffline);
+    window.addEventListener("online", handleOnline);
+
+    return () => {
+      window.removeEventListener("offline", handleOffline);
+      window.removeEventListener("online", handleOnline);
+    };
+  }, []);
+
   // --- #31: read category from URL on first render ---
   const [filter, setFilter] = useState<ScenarioFilter>(() =>
     parseCategory(searchParams?.get("category") ?? null),
   );
+  const categoryTabRefs = useRef<Partial<Record<ScenarioFilter, HTMLButtonElement>>>({});
 
   // Sync filter, search, and sort with URL (#31, #153)
   const prevStateRef = useRef<{ filter: ScenarioFilter; search: string; sort: SortOrder }>({
@@ -198,6 +252,15 @@ export function Dashboard() {
 
   const [restoringRun, setRestoringRun] = useState(false);
   const [restorationError, setRestorationError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setFavorites(new Set(readFavorites()));
+    setFavoritesLoaded(true);
+  }, []);
+
+  useEffect(() => {
+    if (favoritesLoaded) writeFavorites([...favorites]);
+  }, [favorites, favoritesLoaded]);
 
   useEffect(() => {
     if (!runIdParam || run) return;
@@ -266,6 +329,33 @@ export function Dashboard() {
     return () => { controller.abort(); };
   }, [previewId]);
 
+  useEffect(() => {
+    if (!previewId) return;
+    const controller = new AbortController();
+    setPreviewHistoryLoading(true);
+    setPreviewVersions([]);
+    setPreviewHistoryNextCursor(undefined);
+    setPreviewHistoryError(null);
+    getScenarioVersions(previewId, 10, previewHistoryCursors[previewHistoryPage], controller.signal)
+      .then((history) => {
+        if (controller.signal.aborted) return;
+        setPreviewVersions(history.items);
+        setPreviewHistoryNextCursor(history.nextCursor);
+      })
+      .catch((reason: unknown) => {
+        if (controller.signal.aborted) return;
+        if (reason instanceof ApiError && reason.code === "PERSISTENCE_REQUIRED") {
+          setPreviewHistoryError("Version history is unavailable because published persistence is disabled.");
+        } else {
+          setPreviewHistoryError(readError(reason));
+        }
+        setPreviewVersions([]);
+        setPreviewHistoryNextCursor(undefined);
+      })
+      .finally(() => { if (!controller.signal.aborted) setPreviewHistoryLoading(false); });
+    return () => controller.abort();
+  }, [previewId, previewHistoryCursors, previewHistoryPage]);
+
   // #39 — Clear rate-limit timer when it expires or component unmounts
   useEffect(() => {
     return () => {
@@ -282,7 +372,7 @@ export function Dashboard() {
     if (!currentStatus || currentStatus === prev) return;
     const scenarioName = run ? (scenarios.find((s) => s.id === run.scenarioId)?.name ?? run.scenarioId) : "";
     let message = "";
-    if (prev === null && currentStatus && !terminalStatuses.has(currentStatus)) {
+    if (prev === null && currentStatus && !TERMINAL_STATUSES.has(currentStatus)) {
       message = `Run started for scenario ${scenarioName}.`;
     } else if (currentStatus === "passed") {
       message = `Run passed for scenario ${scenarioName}.`;
@@ -292,11 +382,25 @@ export function Dashboard() {
         : "Check the report for details.";
       message = `Run failed for scenario ${scenarioName}. ${failSummary}`;
     }
+    // Catalogue recovery: scenarios were previously unavailable and now loaded.
+    if (prevCatalogueErrorRef.current && catalogueError === null && scenarios.length > 0) {
+      message = `Catalogue recovered. ${scenarios.length} scenarios available.`;
+      prevCatalogueErrorRef.current = null;
+    } else if (catalogueError !== null) {
+      prevCatalogueErrorRef.current = catalogueError;
+    }
+    // Polling recovery: run monitoring was previously failing and now succeeds.
+    if (prevPollingErrorRef.current && pollingError === null && consecutiveFailures === 0 && run) {
+      message = `Run monitoring resumed for scenario ${run.scenarioId}.`;
+      prevPollingErrorRef.current = null;
+    } else if (pollingError !== null || consecutiveFailures > 0) {
+      prevPollingErrorRef.current = pollingError ?? `Polling failure ${consecutiveFailures}`;
+    }
     if (message && message !== lastAnnouncedRef.current) {
       lastAnnouncedRef.current = message;
       setLiveAnnouncement(message);
     }
-  }, [run, scenarios]);
+  }, [run, scenarios, catalogueError, pollingError, consecutiveFailures]);
 
   const loadScenarios = useCallback(() => {
     let active = true;
@@ -329,13 +433,10 @@ export function Dashboard() {
     return loadScenarios();
   }, [loadScenarios]);
 
-  // Apply filter, search, and sort (#29, #30)
+  const favoriteIds = useMemo(() => new Set(favorites), [favorites]);
   const filteredScenarios = useMemo(() => {
-    const filtered = scenarios.filter(
-      (s) => filterScenario(s, filter) && searchScenario(s, searchQuery),
-    );
-    return sortScenarios(filtered, sortOrder);
-  }, [scenarios, filter, searchQuery, sortOrder]);
+    return scenarios.filter((s) => filterScenario(s, filter, favoriteIds));
+  }, [scenarios, filter, favoriteIds]);
 
   useEffect(() => {
     if (filteredScenarios.length > 0) {
@@ -348,8 +449,9 @@ export function Dashboard() {
   }, [filteredScenarios, selectedId]);
 
   useEffect(() => {
-    if (!run || isOffline || terminalStatuses.has(run.status)) return;
-    if (consecutiveFailures >= 5) return; // Exhausted retries
+    if (!run || isOffline || isBrowserOffline || !navigator.onLine || TERMINAL_STATUSES.has(run.status)) return;
+    const reconnectRead = reconnectedRef.current;
+    if (consecutiveFailures >= 5 && !reconnectRead) return; // Exhausted retries
 
     const activeRunId = run.id;
     let active = true;
@@ -422,7 +524,12 @@ export function Dashboard() {
 
     const delay = consecutiveFailures === 0 ? 1000 : Math.pow(2, consecutiveFailures - 1) * 1000;
     document.addEventListener("visibilitychange", handleVisibilityChange);
-    schedule(delay);
+    if (reconnectRead) {
+      reconnectedRef.current = false;
+      void poll();
+    } else {
+      schedule(delay);
+    }
 
     return () => {
       active = false;
@@ -431,9 +538,39 @@ export function Dashboard() {
       inFlightController?.abort();
       if (timerId !== null) window.clearTimeout(timerId);
     };
-  }, [run, isOffline, consecutiveFailures]);
+  }, [run, isOffline, isBrowserOffline, consecutiveFailures]);
+
+  // #201 — Save terminal runs to recent-run history
+  const prevRunIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!run || !TERMINAL_STATUSES.has(run.status)) return;
+    if (prevRunIdRef.current === run.id) return;
+    prevRunIdRef.current = run.id;
+    const entry: RecentRunEntry = { id: run.id, scenarioId: run.scenarioId, timestamp: Date.now() };
+    saveRecentRun(entry);
+    setRecentRuns(getRecentRuns());
+  }, [run]);
 
   const selected = useMemo(() => scenarios.find((scenario) => scenario.id === selectedId), [scenarios, selectedId]);
+  const selectedVersion = selected
+    ? runVersionSelection?.scenarioId === selected.id ? runVersionSelection.version : selected.version
+    : undefined;
+
+  async function handlePreviewVersion(version: number) {
+    if (!previewId) return;
+    setPreviewLoading(true);
+    setPreviewError(null);
+    try {
+      const detail = await getScenarioVersion(previewId, version);
+      setPreviewScenario(detail);
+      setSelectedId(previewId);
+      setRunVersionSelection({ scenarioId: previewId, version });
+    } catch (reason) {
+      setPreviewError(readError(reason));
+    } finally {
+      setPreviewLoading(false);
+    }
+  }
 
   function handlePreviewDownload() {
     if (!previewScenario) return;
@@ -564,9 +701,31 @@ export function Dashboard() {
       } else if (updated.size < MAX_FAVORITES) {
         updated.add(scenarioId);
       }
-      saveFavorites(updated);
+      writeFavorites([...updated]);
       return updated;
     });
+  }
+
+  async function handleImportReport(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setImportError(null);
+    try {
+      const text = await file.text();
+      const report = parseReportJson(text, MAX_REPORT_FILE_BYTES);
+      setRun(report);
+      setIsOffline(true);
+      setViewMode("report");
+      e.target.value = "";
+    } catch (err) {
+      setImportError(err instanceof Error ? err.message : "Failed to import report.");
+    }
+  }
+
+  function handleExitOffline() {
+    setIsOffline(false);
+    setImportError(null);
+    setRun(null);
   }
 
   const isRunning = !!run && !terminalStatuses.has(run.status);
@@ -636,21 +795,55 @@ export function Dashboard() {
         </div>
 
         {/* Filters row */}
-        <div className="scenario-filters" role="tablist" aria-label="Scenario filter options">
+        <div
+          className="scenario-filters"
+          role="tablist"
+          aria-label="Scenario filter options"
+          aria-describedby="scenario-filter-instructions"
+        >
           {FILTER_OPTIONS.map((option) => (
             <button
               key={option.key}
+              id={`scenario-tab-${option.key}`}
+              ref={(element) => {
+                categoryTabRefs.current[option.key] = element ?? undefined;
+              }}
               type="button"
               role="tab"
               aria-selected={filter === option.key}
+              tabIndex={filter === option.key ? 0 : -1}
               aria-controls="scenario-grid"
               className={`filter-pill ${filter === option.key ? "active" : ""}`}
               onClick={() => setFilter(option.key)}
+              onKeyDown={(event) => {
+                const currentIndex = FILTER_OPTIONS.findIndex((item) => item.key === option.key);
+                let nextIndex: number | null = null;
+                if (event.key === "ArrowRight") {
+                  nextIndex = (currentIndex + 1) % FILTER_OPTIONS.length;
+                } else if (event.key === "ArrowLeft") {
+                  nextIndex = (currentIndex - 1 + FILTER_OPTIONS.length) % FILTER_OPTIONS.length;
+                } else if (event.key === "Home") {
+                  nextIndex = 0;
+                } else if (event.key === "End") {
+                  nextIndex = FILTER_OPTIONS.length - 1;
+                }
+
+                if (nextIndex !== null) {
+                  event.preventDefault();
+                  categoryTabRefs.current[FILTER_OPTIONS[nextIndex].key]?.focus();
+                } else if (event.key === "Enter" || event.key === " ") {
+                  event.preventDefault();
+                  setFilter(option.key);
+                }
+              }}
             >
               {option.label}
             </button>
           ))}
         </div>
+        <p id="scenario-filter-instructions" className="sr-only">
+          Use the Left and Right Arrow keys or Home and End to move between filters. Press Enter or Space to apply the focused filter.
+        </p>
 
         {/* Search + Sort toolbar (#29 #30) */}
         <div className="catalogue-toolbar">
@@ -730,7 +923,14 @@ export function Dashboard() {
           </div>
         )}
 
-        <div className="scenario-grid" id="scenario-grid" aria-busy={loading}>
+        <div
+          className="scenario-grid"
+          id="scenario-grid"
+          role="tabpanel"
+          aria-labelledby={`scenario-tab-${filter}`}
+          tabIndex={0}
+          aria-busy={loading}
+        >
           {loading ? (
             [1, 2, 3].map((item) => <div className="scenario-card skeleton" key={item} />)
           ) : catalogueError ? (
@@ -756,11 +956,12 @@ export function Dashboard() {
                 className={`scenario-card ${selectedId === scenario.id ? "selected" : ""}`}
                 key={scenario.id}
                 id={`scenario-card-${scenario.id}`}
-                onClick={() => setSelectedId(scenario.id)}
+                onClick={() => { setSelectedId(scenario.id); setRunVersionSelection(null); }}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" || e.key === " ") {
                     e.preventDefault();
                     setSelectedId(scenario.id);
+                    setRunVersionSelection(null);
                   }
                 }}
               >
@@ -790,16 +991,25 @@ export function Dashboard() {
                   disabled={!favorites.has(scenario.id) && favorites.size >= MAX_FAVORITES}
                   onClick={(e) => { e.stopPropagation(); toggleFavorite(scenario.id); }}
                 >
-                  ★
+                  <span className="card-index">0{index + 1}</span>
+                  <ScenarioIcon kind={scenario.id} />
+                  <span className="scenario-name">{scenario.name}</span>
+                  <span className="scenario-description">{scenario.description}</span>
+                  <span className="version">V{scenario.version}</span>
                 </button>
                 <button
                   type="button"
                   className="preview-btn"
                   aria-label={`Preview definition for ${scenario.name}`}
                   aria-expanded={previewId === scenario.id}
-                  onClick={(e) => { e.stopPropagation(); setPreviewId(previewId === scenario.id ? null : scenario.id); }}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setPreviewHistoryPage(0);
+                    setPreviewHistoryCursors([undefined]);
+                    setPreviewId(previewId === scenario.id ? null : scenario.id);
+                  }}
                 >
-                  {previewId === scenario.id ? "Close" : "Details"}
+                  {favorites.has(scenario.id) ? "★" : "☆"}
                 </button>
               </div>
             ))
@@ -847,7 +1057,7 @@ export function Dashboard() {
         )}
 
         <div className="launch-panel">
-          <div><span className="label">SELECTED SCENARIO</span><strong>{selected?.name ?? "Choose a scenario"}</strong><span>{selected?.id ?? "—"}</span></div>
+          <div><span className="label">SELECTED SCENARIO</span><strong>{selected?.name ?? "Choose a scenario"}</strong><span>{selected ? `${selected.id} · version ${selectedVersion}` : "—"}</span></div>
           <button
             className="run-button"
             type="button"
@@ -865,7 +1075,47 @@ export function Dashboard() {
         </div>
       </section>
 
+      {recentRuns.length > 0 && (
+        <section className="workspace shell" style={{ paddingTop: "0" }}>
+          <div className="section-heading" style={{ marginBottom: "12px" }}>
+            <div><p className="eyebrow">RECENT RUNS</p></div>
+            <button
+              type="button"
+              className="run-button run-button--secondary"
+              style={{ minWidth: "auto", padding: "6px 12px", fontSize: "12px" }}
+              onClick={() => { clearRecentRuns(); setRecentRuns([]); }}
+            >
+              Clear history
+            </button>
+          </div>
+          <ul style={{ listStyle: "none", padding: 0, margin: 0, display: "flex", flexWrap: "wrap", gap: "8px" }}>
+            {recentRuns.map((entry) => (
+              <li key={entry.id}>
+                <button
+                  type="button"
+                  className="run-button run-button--secondary"
+                  style={{ minWidth: "auto", padding: "6px 12px", fontSize: "12px", fontFamily: "monospace" }}
+                  title={`${entry.scenarioId} — ${new Date(entry.timestamp).toLocaleString()}`}
+                  onClick={() => {
+                    const newParams = new URLSearchParams(searchParams?.toString() ?? "");
+                    newParams.set("runId", entry.id);
+                    router.replace(pathname + "?" + newParams.toString(), { scroll: false });
+                  }}
+                >
+                  {entry.id.slice(0, 8)}…
+                </button>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
       <section className="results shell">
+        {isBrowserOffline && (
+          <p className="browser-offline-banner" role="status" aria-live="polite">
+            You are offline. Run updates are paused and will resume when your connection returns.
+          </p>
+        )}
         <div className="section-heading">
           <div><p className="eyebrow">02 / INSPECT THE RUN</p><h2>{viewMode === "compare" ? "Report comparison" : "Execution report"}</h2></div>
           <div className="report-controls">
@@ -916,7 +1166,7 @@ export function Dashboard() {
                     </button>
                   ))}
                 </div>
-                {terminalStatuses.has(run.status) && (
+                {TERMINAL_STATUSES.has(run.status) && (
                   <button type="button" className="print-button" onClick={() => window.print()}>
                     Print report
                   </button>
@@ -984,7 +1234,7 @@ export function Dashboard() {
   );
 }
 
-function RunView({ run, reportFilter, scenarioName }: { run: RunReport; reportFilter: ReportFilter; scenarioName: string }) {
+function RunView({ run, reportFilter, scenarioName, isOffline }: { run: RunReport; reportFilter: ReportFilter; scenarioName: string; isOffline: boolean }) {
   const isTerminal = terminalStatuses.has(run.status);
   const [now, setNow] = useState(() => Date.now());
   const [downloading, setDownloading] = useState(false);
@@ -1000,6 +1250,10 @@ function RunView({ run, reportFilter, scenarioName }: { run: RunReport; reportFi
 
   const createdLabel = formatLocaleDateTime(run.createdAt);
   const completedLabel = run.completedAt ? formatLocaleDateTime(run.completedAt) : null;
+  const expiryTimestamp = typeof run.expiresAt === "string" ? Date.parse(run.expiresAt) : NaN;
+  const expiryDate = Number.isFinite(expiryTimestamp) ? new Date(expiryTimestamp) : null;
+  const expiryIso = expiryDate?.toISOString();
+  const expiryLabel = expiryIso ? formatLocaleDateTime(expiryIso) : null;
   const durationLabel = run.completedAt
     ? computeDuration(run.createdAt, run.completedAt)
     : isTerminal
@@ -1072,6 +1326,12 @@ function RunView({ run, reportFilter, scenarioName }: { run: RunReport; reportFi
           {completedLabel ? <><span>COMPLETED</span><code title={run.completedAt}>{completedLabel}</code></> : null}
           {durationLabel ? <><span>DURATION</span><code aria-live="off" data-testid="run-duration">{durationLabel}</code></> : null}
         </div>
+        {expiryIso && expiryLabel && (
+          <p className="report-expiration-hint">
+            Best-effort report retention deadline: <time dateTime={expiryIso}>{expiryLabel}</time> (local time).
+            Retention is not guaranteed; a report already loaded stays visible here.
+          </p>
+        )}
         {!isTerminal && <div className="running-row"><span className="spinner" /><div><strong>{titleCase(run.status)}</strong><span>Esure is executing this flow on Stellar Testnet.</span></div></div>}
         {reportFilter === "failed" && visibleSteps.length === 0 && visibleAssertions.length === 0 && (
           <div className="empty-checks" role="status">
@@ -1105,11 +1365,6 @@ function RunView({ run, reportFilter, scenarioName }: { run: RunReport; reportFi
           </div>
         ))}
         {run.assertions.map((assertion, index) => (
-          <AssertionRow
-            key={`${assertion.type}-${index}`}
-            assertion={assertion}
-            hidden={reportFilter === "failed" && assertion.status !== "failed"}
-          />
           <AssertionRow key={`${assertion.type}-${index}`} assertion={assertion} reportFilter={reportFilter} />
         ))}
         {run.error && (
@@ -1188,6 +1443,7 @@ function ReportComparisonView({ currentRun }: { currentRun: RunReport | null }) 
   const [reportB, setReportB] = useState<RunReport | null>(null);
   const [errorA, setErrorA] = useState<string | null>(null);
   const [errorB, setErrorB] = useState<string | null>(null);
+  const [downloadError, setDownloadError] = useState<string | null>(null);
 
   async function handleFileA(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
@@ -1223,10 +1479,30 @@ function ReportComparisonView({ currentRun }: { currentRun: RunReport | null }) 
     }
   }
 
-  const comparison = useMemo(() => {
+  const comparison = useMemo<ReportComparison | null>(() => {
     if (!reportA || !reportB) return null;
     return compareReports(reportA, reportB);
   }, [reportA, reportB]);
+
+  function handleDownloadComparison() {
+    if (!reportA || !reportB || !comparison) return;
+    setDownloadError(null);
+    try {
+      const artifact = buildComparisonArtifact(reportA, reportB, comparison);
+      const json = JSON.stringify(artifact, null, 2);
+      const blob = new Blob([json], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = `esure-comparison-${reportA.id.slice(0, 8)}-vs-${reportB.id.slice(0, 8)}.json`;
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setDownloadError(err instanceof Error ? err.message : "Failed to build comparison artifact.");
+    }
+  }
 
   return (
     <div className="comparison-container">
@@ -1342,33 +1618,110 @@ function ReportComparisonView({ currentRun }: { currentRun: RunReport | null }) 
               <span className="label">ASSERTION DIFFERENCES ({comparison.assertions.length})</span>
             </div>
             {comparison.assertions.map((a) => (
-              <div key={a.key} className="assertion report-row">
+              <div key={a.key} className={`assertion report-row ${a.evidenceChanged ? "assertion--evidence-changed" : ""}`}>
                 <span className={`step-dot ${a.statusB || a.statusA || "failed"}`}><CheckIcon /></span>
                 <div>
-                  <span className="label">{a.key} / {a.statusChange.toUpperCase()}</span>
+                  <span className="label">{a.key} / {a.statusChange.toUpperCase()}{a.evidenceChanged ? " · evidence changed" : ""}</span>
                   <strong>{a.type}</strong>
                   <p style={{ margin: "4px 0 0", fontSize: "12px", color: "var(--muted)" }}>
-                    Report A: <code>{a.statusA ?? "none"}</code> | Report B: <code>{a.statusB ?? "none"}</code>
+                    Report A: <code>{a.statusA ?? "none"}</code> | Report B: <code>{a.statusB ?? "none"}</code>{a.evidenceChanged && (
+                      <>
+                        <br />
+                        <span style={{ fontSize: "11px", color: "#b45309" }}>Expected/actual evidence differs between reports.</span>
+                      </>
+                    )}
                   </p>
                 </div>
               </div>
             ))}
           </div>
+
+          {/* Issue #202 — Download comparison as standalone JSON artifact */}
+          <div style={{ marginTop: "16px", display: "flex", alignItems: "center", gap: "12px" }}>
+            <button
+              type="button"
+              className="download"
+              data-testid="download-comparison"
+              onClick={handleDownloadComparison}
+            >
+              <span>Download comparison JSON</span>
+              <DownloadIcon />
+            </button>
+            {downloadError && (
+              <p className="download-error" role="alert" data-testid="comparison-download-error">
+                {downloadError}
+              </p>
+            )}
+          </div>
         </div>
       ) : null}
+    </div>
+  )
+}
+/** Download a comparison as a versioned JSON artifact (#202). */
+function ComparisonDownloadButton({
+  reportA,
+  reportB,
+  comparison,
+}: {
+  reportA: RunReport | null;
+  reportB: RunReport | null;
+  comparison: ReportComparison | null;
+}) {
+  const [downloadError, setDownloadError] = useState<string | null>(null);
+
+  if (!reportA || !reportB || !comparison) return null;
+
+  function handleDownload() {
+    setDownloadError(null);
+    try {
+      const artifact = {
+        /** Comparison format version — bump when the shape changes. */
+        version: 1,
+        generatedAt: new Date().toISOString(),
+        reportA: { id: reportA!.id, scenarioId: reportA!.scenarioId, scenarioVersion: reportA!.scenarioVersion, status: reportA!.status, createdAt: reportA!.createdAt, completedAt: reportA!.completedAt ?? null },
+        reportB: { id: reportB!.id, scenarioId: reportB!.scenarioId, scenarioVersion: reportB!.scenarioVersion, status: reportB!.status, createdAt: reportB!.createdAt, completedAt: reportB!.completedAt ?? null },
+        comparison: comparison!,
+      };
+      const blob = new Blob([JSON.stringify(artifact, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = `esure-comparison-${reportA!.id.slice(0, 8)}-vs-${reportB!.id.slice(0, 8)}.json`;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      URL.revokeObjectURL(url);
+    } catch {
+      setDownloadError("Failed to generate comparison download.");
+    }
+  }
+
+  return (
+    <div style={{ padding: "16px 0 0" }}>
+      <button type="button" className="run-button run-button--secondary" onClick={handleDownload} style={{ padding: "8px 14px", minWidth: "auto" }}>
+        Download comparison as JSON
+      </button>
+      {downloadError && (
+        <p className="download-error" role="alert" data-testid="comparison-download-error" style={{ marginTop: "8px" }}>
+          {downloadError}
+        </p>
+      )}
+    </div>
+  );
+}
+
 // #34 — Expandable assertion row with expected / actual values
-function AssertionRow({ assertion, hidden }: { assertion: import("@/lib/api").AssertionResult; hidden?: boolean }) {
 function AssertionRow({ assertion, reportFilter }: { assertion: import("@/lib/api").AssertionResult; reportFilter?: ReportFilter }) {
   const [expanded, setExpanded] = useState(false);
   const hasDiff = assertion.expected !== undefined || assertion.actual !== undefined;
   const isFailed = assertion.status === "failed";
 
   return (
-    <div className={`assertion report-row ${isFailed && hasDiff ? "assertion--has-diff" : ""}`} hidden={hidden}>
     <div className={`assertion report-row ${isFailed && hasDiff ? "assertion--has-diff" : ""}`} hidden={reportFilter === "failed" && assertion.status !== "failed"}>
       <span className={`step-dot ${assertion.status}`}><CheckIcon /></span>
       <div className="assertion-body">
-        <span className="label">ASSERTION / {assertion.type}</span>
+        <span className="label">{assertion.subjectRef ? `${assertion.subjectRef} / ` : ""}ASSERTION / {assertion.type}</span>
         <span className="print-status-label">{titleCase(assertion.status)}</span>
         <strong>{assertion.message}</strong>
         {hasDiff && (
