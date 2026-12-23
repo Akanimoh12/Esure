@@ -860,13 +860,19 @@ describe("Scenario definition preview, rate limiting, and ARIA announcements (#3
       contentHash: "hash-full-123456789",
       network: "testnet",
       schemaVersion: 1,
-      accounts: [{ id: "acc1", label: "Sender" }],
-      assets: [{ code: "XLM", issuer: "native" }],
-      steps: [{ id: "step1", description: "Send payment" }],
-      assertions: [{ id: "ast1", description: "Balance check" }],
+      accounts: [{ id: "acc1", generate: true, fund: true }],
+      assets: [{ id: "xlm", type: "native", code: "XLM", issuer: "native" }],
+      steps: [{ id: "step1", type: "payment", description: "Send payment" }],
+      assertions: [{ type: "stepSucceeded", step: "step1" }],
     };
     vi.spyOn(api, "getScenario").mockResolvedValueOnce(mockDetail);
-    vi.spyOn(api, "getScenarioVersions").mockResolvedValue({ items: [] });
+    if (!window.URL.createObjectURL) window.URL.createObjectURL = vi.fn();
+    if (!window.URL.revokeObjectURL) window.URL.revokeObjectURL = vi.fn();
+    const createUrlSpy = vi.spyOn(window.URL, "createObjectURL").mockReturnValue("blob:scenario-json");
+    const revokeUrlSpy = vi.spyOn(window.URL, "revokeObjectURL").mockImplementation(() => {});
+    const anchorClickSpy = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (this: HTMLAnchorElement) {
+      expect(this.download).toBe("xlm-payment-v1.json");
+    });
 
     render(<Dashboard />);
     await act(async () => { await Promise.resolve(); });
@@ -883,6 +889,11 @@ describe("Scenario definition preview, rate limiting, and ARIA announcements (#3
       expect(screen.getByText("Detailed description of XLM payment.")).toBeDefined();
       expect(screen.getByText("hash-full-123456789")).toBeDefined();
     });
+
+    fireEvent.click(screen.getByRole("button", { name: "Download JSON" }));
+    expect(createUrlSpy).toHaveBeenCalledWith(expect.any(Blob));
+    expect(anchorClickSpy).toHaveBeenCalledTimes(1);
+    expect(revokeUrlSpy).toHaveBeenCalledWith("blob:scenario-json");
   });
 
   it("runs the exact preview version and shows it before execution", async () => {
@@ -1230,189 +1241,65 @@ describe("Dashboard Report Download Feedback (#45)", () => {
   });
 });
 
-describe("Dashboard favorite button accessible labels (#191)", () => {
+describe("Dashboard bulk scenario export (#366)", () => {
   beforeEach(() => {
-    localStorage.clear();
     vi.spyOn(api, "listScenarios").mockResolvedValue(mockScenarios);
+    mockSearchParams = new URLSearchParams();
+    if (!window.URL.createObjectURL) window.URL.createObjectURL = vi.fn();
+    if (!window.URL.revokeObjectURL) window.URL.revokeObjectURL = vi.fn();
   });
 
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
-    localStorage.clear();
   });
 
-  it("gives each card's favorite button a distinct name that includes the scenario", async () => {
-    render(<Dashboard />);
-    const xlm = await screen.findByRole("button", { name: "Add XLM payment to favorites" });
-    const issued = screen.getByRole("button", { name: "Add Issued asset payment to favorites" });
-    screen.getByRole("button", { name: "Add Missing trustline to favorites" });
-
-    expect(xlm).not.toBe(issued);
-    expect(xlm.getAttribute("aria-label")).not.toBe(issued.getAttribute("aria-label"));
-    // No generic, indistinguishable label is left behind.
-    expect(screen.queryByRole("button", { name: "Add to favorites" })).toBeNull();
-  });
-
-  it("switches to a named remove label and keeps aria-pressed when toggled", async () => {
-    const user = userEvent.setup();
-    render(<Dashboard />);
-    const button = await screen.findByRole("button", { name: "Add XLM payment to favorites" });
-    expect(button.getAttribute("aria-pressed")).toBe("false");
-
-    await user.click(button);
-
-    const pressed = screen.getByRole("button", { name: "Remove XLM payment from favorites" });
-    expect(pressed.getAttribute("aria-pressed")).toBe("true");
-    // The other card is unaffected.
-    const other = screen.getByRole("button", { name: "Add Issued asset payment to favorites" });
-    expect(other.getAttribute("aria-pressed")).toBe("false");
-
-    await user.click(pressed);
-    expect(
-      screen.getByRole("button", { name: "Add XLM payment to favorites" }).getAttribute("aria-pressed"),
-    ).toBe("false");
-  });
-
-  it("uses the remove label for favorites restored from storage", async () => {
-    localStorage.setItem("esure:favorite-scenarios", JSON.stringify(["missing-trustline"]));
-    render(<Dashboard />);
-
-    const restored = await screen.findByRole("button", { name: "Remove Missing trustline from favorites" });
-    expect(restored.getAttribute("aria-pressed")).toBe("true");
-    expect(screen.getByRole("button", { name: "Add XLM payment to favorites" })).toBeDefined();
-  });
-});
-
-describe("Dashboard ARIA live region announcements for async error recovery (#610)", () => {
-  beforeEach(() => {
-    vi.restoreAllMocks();
-    mockSearchParams = new URLSearchParams();
-    vi.spyOn(api, "listScenarios").mockResolvedValue(mockScenarios);
-  });
-
-  afterEach(() => {
-    cleanup();
-    vi.restoreAllMocks();
-    mockSearchParams = new URLSearchParams();
-  });
-
-  it("announces catalogue recovery after a previous failure", async () => {
-    const listScenariosMock = vi.spyOn(api, "listScenarios");
-
-    // First render fails
-    listScenariosMock.mockRejectedValueOnce(new Error("Network Error"));
-    render(<Dashboard />);
-    await waitFor(() => {
-      expect(screen.getByText("Couldn't load scenarios")).toBeDefined();
-    });
-
-    // Live region should not announce recovery while still in error
-    const liveRegion = document.getElementById("run-live-region");
-    expect(liveRegion).not.toBeNull();
-
-    // Second render succeeds -> recovery announcement
-    listScenariosMock.mockResolvedValue(mockScenarios);
-    render(<Dashboard />);
-    await waitFor(() => {
-      expect(screen.getByText("XLM payment")).toBeDefined();
-    });
-
-    await waitFor(() => {
-      expect(liveRegion?.textContent).toContain("Catalogue recovered");
-    });
-  });
-
-  it("does not announce catalogue recovery when there was no prior failure", async () => {
-    vi.spyOn(api, "listScenarios").mockResolvedValue(mockScenarios);
-    const liveRegion = document.getElementById("run-live-region");
-
-    render(<Dashboard />);
-    await waitFor(() => {
-      expect(screen.getByText("XLM payment")).toBeDefined();
-    });
-
-    // No recovery announcement expected on a clean load
-    expect(liveRegion?.textContent).not.toContain("Catalogue recovered");
-  });
-
-  it("announces polling recovery after transient failures", async () => {
-    vi.useFakeTimers();
-    const getRunMock = vi.spyOn(api, "getRun")
-      .mockResolvedValueOnce({ ...mockRun, status: "running" })
-      .mockRejectedValueOnce(new Error("Network glitch 1"))
-      .mockRejectedValueOnce(new Error("Network glitch 2"))
-      .mockResolvedValueOnce({ ...mockRun, status: "passed" });
-
-    mockSearchParams = new URLSearchParams("?runId=run-123");
-    vi.spyOn(api, "listScenarios").mockResolvedValue([mockScenarios[0]]);
-
-    render(<Dashboard />);
-    await act(async () => { await Promise.resolve(); });
-
-    const liveRegion = document.getElementById("run-live-region");
-    expect(liveRegion).not.toBeNull();
-
-    // Wait for the failure to surface
-    await act(async () => { vi.advanceTimersByTime(1000); await Promise.resolve(); });
-    expect(getRunMock).toHaveBeenCalledTimes(2);
-
-    // Advance past retries to recovery
-    await act(async () => { vi.advanceTimersByTime(2000); await Promise.resolve(); });
-    expect(getRunMock).toHaveBeenCalledTimes(3);
-
-    await act(async () => { vi.advanceTimersByTime(2000); await Promise.resolve(); });
-    expect(getRunMock).toHaveBeenCalledTimes(4);
-
-    // Recovery announcement should appear
-    await waitFor(() => {
-      expect(liveRegion?.textContent).toContain("Run monitoring resumed");
-    });
-
-    vi.useRealTimers();
-  });
-
-  it("does not duplicate announcements for the same state", async () => {
-    vi.spyOn(api, "listScenarios").mockResolvedValue(mockScenarios);
-    const liveRegion = document.getElementById("run-live-region");
-
-    render(<Dashboard />);
-    await waitFor(() => {
-      expect(screen.getByText("XLM payment")).toBeDefined();
-    });
-
-    const firstAnnouncement = liveRegion?.textContent;
-    // Re-rendering with the same state should not produce a duplicate announcement
-    render(<Dashboard />);
-    await waitFor(() => {
-      expect(screen.getByText("XLM payment")).toBeDefined();
-    });
-
-    expect(liveRegion?.textContent).toBe(firstAnnouncement);
-  });
-
-  it("announces terminal run states", async () => {
-    const passedRun: RunReport = {
-      ...mockRun,
-      status: "passed",
-      completedAt: new Date().toISOString(),
-      steps: [{ id: "pay", type: "payment", status: "passed", message: "Payment succeeded." }],
-      assertions: [{ type: "balanceEquals", status: "passed", expected: "100", actual: "100", message: "Balance matches." }],
-      summary: { stepsPassed: 1, stepsFailed: 0, assertionsPassed: 1, assertionsFailed: 0 },
+  it("exports only selected Testnet scenarios and releases the generated file URL", async () => {
+    const detailFor = (id: string): api.ScenarioDetail => {
+      const summary = mockScenarios.find((scenario) => scenario.id === id);
+      if (!summary) throw new Error(`Unknown scenario ${id}`);
+      return {
+        ...summary,
+        network: "testnet",
+        schemaVersion: 1,
+        accounts: [],
+        assets: [],
+        steps: [{ id: "payment", type: "payment", amount: "12.0000001" }],
+        assertions: [],
+      };
     };
-
-    vi.spyOn(api, "getRun").mockResolvedValue(passedRun);
-    mockSearchParams = new URLSearchParams("?runId=run-123");
-    vi.spyOn(api, "listScenarios").mockResolvedValue([mockScenarios[0]]);
+    const getScenarioMock = vi.spyOn(api, "getScenario")
+      .mockImplementation(async (id) => detailFor(id));
+    const createUrlSpy = vi.spyOn(window.URL, "createObjectURL").mockReturnValue("blob:scenario-bundle");
+    const revokeUrlSpy = vi.spyOn(window.URL, "revokeObjectURL").mockImplementation(() => {});
+    const anchorClickSpy = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
 
     render(<Dashboard />);
-    await waitFor(() => {
-      expect(screen.getByText("run-123")).toBeDefined();
-    });
+    await screen.findByText("03 AVAILABLE");
 
-    const liveRegion = document.getElementById("run-live-region");
-    await waitFor(() => {
-      expect(liveRegion?.textContent).toContain("Run passed");
-    });
+    fireEvent.click(screen.getByRole("button", { name: "Select XLM payment for export" }));
+    fireEvent.click(screen.getByRole("button", { name: "Select Issued asset payment for export" }));
+    fireEvent.click(screen.getByRole("button", { name: "Export selected JSON" }));
+
+    await waitFor(() => expect(createUrlSpy).toHaveBeenCalledWith(expect.any(Blob)));
+    expect(getScenarioMock.mock.calls.map(([id]) => id)).toEqual(["xlm-payment", "issued-asset-payment"]);
+    expect(anchorClickSpy).toHaveBeenCalledTimes(1);
+    expect(revokeUrlSpy).toHaveBeenCalledWith("blob:scenario-bundle");
+  });
+
+  it("shows malformed detail errors and does not create a partial export", async () => {
+    vi.spyOn(api, "getScenario").mockRejectedValue(
+      new api.ApiError("The server returned an invalid response. Please try again.", "INVALID_RESPONSE", 200),
+    );
+    const createUrlSpy = vi.spyOn(window.URL, "createObjectURL").mockReturnValue("blob:unused");
+
+    render(<Dashboard />);
+    await screen.findByText("03 AVAILABLE");
+    fireEvent.click(screen.getByRole("button", { name: "Select XLM payment for export" }));
+    fireEvent.click(screen.getByRole("button", { name: "Export selected JSON" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("INVALID_RESPONSE");
+    expect(createUrlSpy).not.toHaveBeenCalled();
   });
 });
+

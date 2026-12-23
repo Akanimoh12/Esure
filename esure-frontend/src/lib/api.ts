@@ -94,6 +94,9 @@ export async function listScenarios(signal?: AbortSignal): Promise<ScenarioSumma
 }
 
 export function startRun(scenarioId: string, scenarioVersion: number, idempotencyKey?: string): Promise<RunReport> {
+  if (!Number.isSafeInteger(scenarioVersion) || scenarioVersion < 1) {
+    return Promise.reject(new ApiError("A valid scenario version is required.", "INVALID_SCENARIO_VERSION", 400));
+  }
   const headers: Record<string, string> = { "content-type": "application/json" };
   if (idempotencyKey) {
     headers["idempotency-key"] = idempotencyKey;
@@ -585,10 +588,103 @@ export interface ScenarioDetail {
   contentHash: string;
   network: "testnet";
   schemaVersion: number;
-  accounts: { id: string; label?: string }[];
-  assets: { id: string; type: string; code?: string; issuer?: string }[];
+  accounts: { id: string; generate: true; fund: boolean }[];
+  assets: ({ id: string; type: "native" } | { id: string; type: "issued"; code: string; issuer: string })[];
   steps: { id: string; type: string; [key: string]: unknown }[];
   assertions: { type: string; [key: string]: unknown }[];
+}
+
+export interface AuthorableScenarioDefinition {
+  schemaVersion: 1;
+  id: string;
+  version: number;
+  name: string;
+  description: string;
+  network: "testnet";
+  accounts: ScenarioDetail["accounts"];
+  assets: ScenarioDetail["assets"];
+  steps: ScenarioDetail["steps"];
+  assertions: ScenarioDetail["assertions"];
+}
+
+export function createAuthorableScenario(detail: ScenarioDetail): AuthorableScenarioDefinition {
+  if (detail.network !== "testnet" || detail.schemaVersion !== 1) {
+    throw new Error("Only Testnet schema version 1 scenarios can be exported.");
+  }
+  return {
+    schemaVersion: 1,
+    id: detail.id,
+    version: detail.version,
+    name: detail.name,
+    description: detail.description,
+    network: "testnet",
+    accounts: detail.accounts,
+    assets: detail.assets,
+    steps: detail.steps,
+    assertions: detail.assertions,
+  };
+}
+
+export function getScenarioJsonFilename(id: string, version: number): string {
+  if (!/^[a-z0-9-]+$/.test(id) || !Number.isSafeInteger(version) || version < 1) {
+    throw new Error("A valid scenario ID and version are required for the export filename.");
+  }
+  return `${id}-v${version}.json`;
+}
+
+export const MAX_BULK_EXPORT_SCENARIOS = 20;
+
+export interface ScenarioBundle {
+  format: "esure-scenario-bundle";
+  formatVersion: 1;
+  network: "testnet";
+  scenarios: {
+    id: string;
+    version: number;
+    contentHash: string;
+    definition: {
+      schemaVersion: number;
+      name: string;
+      description: string;
+      network: "testnet";
+      accounts: ScenarioDetail["accounts"];
+      assets: ScenarioDetail["assets"];
+      steps: ScenarioDetail["steps"];
+      assertions: ScenarioDetail["assertions"];
+    };
+  }[];
+}
+
+export function createScenarioBundle(scenarios: ScenarioDetail[]): ScenarioBundle {
+  if (scenarios.length === 0 || scenarios.length > MAX_BULK_EXPORT_SCENARIOS) {
+    throw new Error(`Select between 1 and ${MAX_BULK_EXPORT_SCENARIOS} scenarios to export.`);
+  }
+  if (new Set(scenarios.map((scenario) => scenario.id)).size !== scenarios.length) {
+    throw new Error("A scenario can only be included once in an export.");
+  }
+
+  return {
+    format: "esure-scenario-bundle",
+    formatVersion: 1,
+    network: "testnet",
+    scenarios: [...scenarios]
+      .sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : a.version - b.version)
+      .map((scenario) => ({
+        id: scenario.id,
+        version: scenario.version,
+        contentHash: scenario.contentHash,
+        definition: {
+          schemaVersion: scenario.schemaVersion,
+          name: scenario.name,
+          description: scenario.description,
+          network: scenario.network,
+          accounts: scenario.accounts,
+          assets: scenario.assets,
+          steps: scenario.steps,
+          assertions: scenario.assertions,
+        },
+      })),
+  };
 }
 
 function isScenarioDetail(value: unknown): value is ScenarioDetail {
@@ -600,10 +696,22 @@ function isScenarioDetail(value: unknown): value is ScenarioDetail {
     && isString(value.description)
     && isString(value.contentHash)
     && value.network === "testnet"
+    && isNonNegativeInteger(value.schemaVersion)
+    && value.schemaVersion > 0
     && Array.isArray(value.accounts)
+    && value.accounts.every((account) => isRecord(account)
+      && isString(account.id)
+      && account.generate === true
+      && typeof account.fund === "boolean")
     && Array.isArray(value.assets)
+    && value.assets.every((asset) => isRecord(asset)
+      && isString(asset.id)
+      && (asset.type === "native"
+        || (asset.type === "issued" && isString(asset.code) && isString(asset.issuer))))
     && Array.isArray(value.steps)
-    && Array.isArray(value.assertions);
+    && value.steps.every((step) => isRecord(step) && isString(step.id) && isString(step.type))
+    && Array.isArray(value.assertions)
+    && value.assertions.every((assertion) => isRecord(assertion) && isString(assertion.type));
 }
 
 export function getScenario(scenarioId: string, signal?: AbortSignal): Promise<ScenarioDetail> {

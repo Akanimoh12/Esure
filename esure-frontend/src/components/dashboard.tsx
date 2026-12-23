@@ -2,38 +2,8 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter, usePathname, useSearchParams } from "next/navigation";
-import {
-  ApiError,
-  RateLimitError,
-  buildComparisonArtifact,
-  compareReports,
-  downloadReport,
-  downloadScenarioDefinition,
-  getRun,
-  getScenario,
-  getScenarioVersion,
-  getScenarioVersions,
-  listScenarios,
-  ERROR_CATEGORY_LABELS,
-  getRetryabilityLabel,
-  MAX_REPORT_FILE_BYTES,
-  parseReportJson,
-  sanitizeErrorMessage,
-  startRun,
-  type AssertionComparison,
-  type ComparisonArtifact,
-  type JsonValue,
-  type ReportComparison,
-  type RunReport,
-  type ScenarioDetail,
-  type ScenarioSummary,
-  type ScenarioVersionSummary,
-} from "@/lib/api";
-
-import { readFavorites, writeFavorites, FAVORITES_STORAGE_KEY } from "@/lib/favorites";
-
-const RECENT_RUNS_STORAGE_KEY = "esure:recent-runs";
-const RECENT_RUNS_MAX = 20;
+import { ApiError, createAuthorableScenario, createScenarioBundle, downloadReport, getRun, getScenario, getScenarioJsonFilename, listScenarios, MAX_BULK_EXPORT_SCENARIOS, RateLimitError, startRun, type JsonValue, type RunReport, type ScenarioDetail, type ScenarioSummary } from "@/lib/api";
+import { MAX_FAVORITES, parseFavoriteIds } from "@/lib/favorites";
 
 const terminalStatuses = new Set(["passed", "failed"]);
 
@@ -41,8 +11,7 @@ interface RecentRunEntry { id: string; scenarioId: string; timestamp: number; }
 
 function getRecentRuns(): RecentRunEntry[] {
   try {
-    const stored = localStorage.getItem(RECENT_RUNS_STORAGE_KEY);
-    return stored ? JSON.parse(stored) : [];
+    return parseFavoriteIds(localStorage.getItem(FAVORITES_STORAGE_KEY));
   } catch {
     return [];
   }
@@ -85,8 +54,6 @@ export const FILTER_OPTIONS: { key: ScenarioFilter; label: string }[] = [
   { key: "favorites", label: "Favorites" },
 ];
 
-export type ReportFilter = "all" | "failed";
-export type SortOrder = "name-asc" | "name-desc" | "id-asc";
 
 export const REPORT_FILTER_OPTIONS: { key: ReportFilter; label: string }[] = [
   { key: "all", label: "All" },
@@ -159,19 +126,12 @@ export function Dashboard() {
   const [isBrowserOffline, setIsBrowserOffline] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<"report" | "compare">("report");
-
   // #32 — Scenario preview panel
   const [previewId, setPreviewId] = useState<string | null>(null);
   const [previewScenario, setPreviewScenario] = useState<ScenarioDetail | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
-  const [previewVersions, setPreviewVersions] = useState<ScenarioVersionSummary[]>([]);
-  const [previewHistoryError, setPreviewHistoryError] = useState<string | null>(null);
-  const [previewHistoryNextCursor, setPreviewHistoryNextCursor] = useState<number | undefined>();
-  const [previewHistoryCursors, setPreviewHistoryCursors] = useState<(number | undefined)[]>([undefined]);
-  const [previewHistoryPage, setPreviewHistoryPage] = useState(0);
-  const [previewHistoryLoading, setPreviewHistoryLoading] = useState(false);
-  const [runVersionSelection, setRunVersionSelection] = useState<{ scenarioId: string; version: number } | null>(null);
+  const [previewDownloadError, setPreviewDownloadError] = useState<string | null>(null);
   const previewAbortRef = useRef<AbortController | null>(null);
   // #198 — Scenario definition download
   const [defDownloading, setDefDownloading] = useState(false);
@@ -199,6 +159,10 @@ export function Dashboard() {
   const [recentRuns, setRecentRuns] = useState<RecentRunEntry[]>(() => getRecentRuns());
   const reconnectedRef = useRef(false);
   const browserOfflineRef = useRef(false);
+
+  const [bulkExportIds, setBulkExportIds] = useState<Set<string>>(() => new Set());
+  const [exportingScenarios, setExportingScenarios] = useState(false);
+  const [bulkExportError, setBulkExportError] = useState<string | null>(null);
 
   // Idempotency key for run creation (#151)
   const [runIdempotencyKey, setRunIdempotencyKey] = useState<string>(() => crypto.randomUUID());
@@ -340,8 +304,7 @@ export function Dashboard() {
     if (!previewId) {
       setPreviewScenario(null);
       setPreviewError(null);
-      setPreviewVersions([]);
-      setPreviewHistoryError(null);
+      setPreviewDownloadError(null);
       return;
     }
     previewAbortRef.current?.abort();
@@ -349,6 +312,7 @@ export function Dashboard() {
     previewAbortRef.current = controller;
     setPreviewLoading(true);
     setPreviewError(null);
+    setPreviewDownloadError(null);
     getScenario(previewId, controller.signal)
       .then((detail) => {
         if (controller.signal.aborted) return;
@@ -608,18 +572,43 @@ export function Dashboard() {
     }
   }
 
+  function handlePreviewDownload() {
+    if (!previewScenario) return;
+    setPreviewDownloadError(null);
+    try {
+      const definition = createAuthorableScenario(previewScenario);
+      const blob = new Blob([JSON.stringify(definition, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      try {
+        anchor.href = url;
+        anchor.download = getScenarioJsonFilename(definition.id, definition.version);
+        document.body.appendChild(anchor);
+        anchor.click();
+      } finally {
+        anchor.remove();
+        URL.revokeObjectURL(url);
+      }
+    } catch (reason: unknown) {
+      setPreviewDownloadError(readError(reason));
+    }
+  }
+
   async function handleRun() {
-    if (!selectedId || selectedVersion === undefined) return;
+    if (!selected || !selectedId) return;
     setIsOffline(false);
     setImportError(null);
     setViewMode("report");
-    if (!selectedId || rateLimitCountdown !== null) return;
+    if (rateLimitCountdown !== null) return;
     setStarting(true);
     setError(null);
     setRun(null);
     try {
       const key = crypto.randomUUID();
-      const newRun = await startRun(selectedId, selectedVersion, key);
+      const visibleVersion = previewId === selectedId && previewScenario?.id === selectedId
+        ? previewScenario.version
+        : selected.version;
+      const newRun = await startRun(selectedId, visibleVersion, key);
       setRun(newRun);
       setRunIdempotencyKey(crypto.randomUUID());
       const newParams = new URLSearchParams(searchParams?.toString() ?? "");
@@ -648,12 +637,68 @@ export function Dashboard() {
     }
   }
 
+  function toggleBulkExport(scenarioId: string) {
+    setBulkExportIds((current) => {
+      const updated = new Set(current);
+      if (updated.has(scenarioId)) {
+        updated.delete(scenarioId);
+      } else if (updated.size < MAX_BULK_EXPORT_SCENARIOS) {
+        updated.add(scenarioId);
+      }
+      return updated;
+    });
+    setBulkExportError(null);
+  }
+
+  async function handleBulkExport() {
+    if (exportingScenarios || bulkExportIds.size === 0) return;
+    const selectedScenarios = scenarios.filter((scenario) => bulkExportIds.has(scenario.id));
+    if (selectedScenarios.length !== bulkExportIds.size) {
+      setBulkExportError("The selected scenarios are no longer available. Refresh the catalogue and try again.");
+      return;
+    }
+
+    setExportingScenarios(true);
+    setBulkExportError(null);
+    try {
+      const details = await Promise.all(selectedScenarios.map((scenario) => getScenario(scenario.id)));
+      const stale = details.find((detail, index) => {
+        const summary = selectedScenarios[index];
+        return !summary
+          || detail.id !== summary.id
+          || detail.version !== summary.version
+          || detail.contentHash !== summary.contentHash;
+      });
+      if (stale) {
+        throw new Error("A selected scenario changed while preparing the export. Refresh the catalogue and try again.");
+      }
+
+      const bundle = createScenarioBundle(details);
+      const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      try {
+        anchor.href = url;
+        anchor.download = "esure-scenario-bundle.json";
+        document.body.appendChild(anchor);
+        anchor.click();
+      } finally {
+        anchor.remove();
+        URL.revokeObjectURL(url);
+      }
+    } catch (reason: unknown) {
+      setBulkExportError(readError(reason));
+    } finally {
+      setExportingScenarios(false);
+    }
+  }
+
   function toggleFavorite(scenarioId: string) {
     setFavorites((prev) => {
       const updated = new Set(prev);
       if (updated.has(scenarioId)) {
         updated.delete(scenarioId);
-      } else {
+      } else if (updated.size < MAX_FAVORITES) {
         updated.add(scenarioId);
       }
       writeFavorites([...updated]);
@@ -847,6 +892,21 @@ export function Dashboard() {
           </div>
         </div>
 
+        <div className="bulk-export-toolbar">
+          <p role="status" aria-live="polite">
+            {bulkExportIds.size} of {MAX_BULK_EXPORT_SCENARIOS} scenarios selected for export
+          </p>
+          <button
+            type="button"
+            className="run-button run-button--secondary"
+            disabled={bulkExportIds.size === 0 || exportingScenarios}
+            onClick={handleBulkExport}
+          >
+            {exportingScenarios ? "Preparing export…" : "Export selected JSON"}
+          </button>
+        </div>
+        {bulkExportError && <div className="preview-error" role="alert">{bulkExportError}</div>}
+
         {error && <div className="error-banner" role="alert"><WarningIcon /><div><strong>Couldn&apos;t complete the request</strong><span>{error}</span></div></div>}
         {pollingError && (
           <div className="error-banner" role="alert">
@@ -912,8 +972,24 @@ export function Dashboard() {
                 <span className="version">V{scenario.version}</span>
                 <button
                   type="button"
-                  className={`scenario-card ${selectedId === scenario.id ? "selected" : ""}`}
-                  onClick={() => setSelectedId(scenario.id)}
+                  className={`bulk-select-btn ${bulkExportIds.has(scenario.id) ? "active" : ""}`}
+                  aria-label={`${bulkExportIds.has(scenario.id) ? "Remove" : "Select"} ${scenario.name} ${bulkExportIds.has(scenario.id) ? "from" : "for"} export`}
+                  aria-pressed={bulkExportIds.has(scenario.id)}
+                  disabled={!bulkExportIds.has(scenario.id) && bulkExportIds.size >= MAX_BULK_EXPORT_SCENARIOS}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    toggleBulkExport(scenario.id);
+                  }}
+                >
+                  {bulkExportIds.has(scenario.id) ? "Selected" : "Select"}
+                </button>
+                <button
+                  type="button"
+                  className={`favorite-btn ${favorites.has(scenario.id) ? "active" : ""}`}
+                  aria-label={`${favorites.has(scenario.id) ? "Remove from" : "Add to"} favorites`}
+                  aria-pressed={favorites.has(scenario.id)}
+                  disabled={!favorites.has(scenario.id) && favorites.size >= MAX_FAVORITES}
+                  onClick={(e) => { e.stopPropagation(); toggleFavorite(scenario.id); }}
                 >
                   <span className="card-index">0{index + 1}</span>
                   <ScenarioIcon kind={scenario.id} />
@@ -969,41 +1045,12 @@ export function Dashboard() {
                   <div><dt>Assertions</dt><dd>{previewScenario.assertions.length}</dd></div>
                 </dl>
                 <p className="preview-description">{previewScenario.description}</p>
-                <button
-                  type="button"
-                  className="run-button run-button--secondary"
-                  style={{ marginTop: "12px", minWidth: "auto", padding: "8px 14px", fontSize: "13px" }}
-                  disabled={defDownloading}
-                  aria-busy={defDownloading}
-                  onClick={async () => {
-                    if (defDownloading) return;
-                    setDefDownloading(true);
-                    setDefDownloadError(null);
-                    try {
-                      const text = await downloadScenarioDefinition(previewScenario.id, previewScenario.version);
-                      let parsed: Record<string, unknown>;
-                      try { parsed = JSON.parse(text); } catch { parsed = {}; }
-                      const { contentHash: _ch, ...exportable } = parsed;
-                      void _ch;
-                      const blob = new Blob([JSON.stringify(exportable, null, 2)], { type: "application/json" });
-                      const url = URL.createObjectURL(blob);
-                      const anchor = document.createElement("a");
-                      anchor.href = url;
-                      anchor.download = `${previewScenario.id}-v${previewScenario.version}.json`;
-                      document.body.appendChild(anchor);
-                      anchor.click();
-                      document.body.removeChild(anchor);
-                      URL.revokeObjectURL(url);
-                    } catch (err) {
-                      setDefDownloadError(err instanceof Error ? err.message : "Download failed.");
-                    } finally {
-                      setDefDownloading(false);
-                    }
-                  }}
-                >
-                  {defDownloading ? "Downloading…" : "Download definition"}
-                </button>
-                {defDownloadError && <p className="download-error" role="alert" style={{ marginTop: "8px", fontSize: "12px" }}>{defDownloadError}</p>}
+                <div className="preview-export">
+                  <button type="button" className="run-button run-button--secondary" onClick={handlePreviewDownload}>
+                    Download JSON
+                  </button>
+                  {previewDownloadError && <p role="alert">{previewDownloadError}</p>}
+                </div>
               </div>
             )}
           </div>
