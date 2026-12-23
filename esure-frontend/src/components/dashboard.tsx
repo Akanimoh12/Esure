@@ -2,10 +2,10 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter, usePathname, useSearchParams } from "next/navigation";
-import { ApiError, createAuthorableScenario, createScenarioBundle, downloadReport, getRun, getScenario, getScenarioJsonFilename, listScenarios, MAX_BULK_EXPORT_SCENARIOS, RateLimitError, startRun, type JsonValue, type RunReport, type ScenarioDetail, type ScenarioSummary } from "@/lib/api";
-import { MAX_FAVORITES, parseFavoriteIds } from "@/lib/favorites";
+import { ApiError, compareAssertionEvidence, deterministicJsonString, findMatchingAssertion, getRun, getScenario, listScenarios, startRun, type AssertionResult, type JsonValue, type RunReport, type ScenarioPreview, type ScenarioPreviewEntry, type ScenarioSummary } from "@/lib/api";
 
 const terminalStatuses = new Set(["passed", "failed"]);
+const scenarioPreviewItemLimit = 20;
 
 interface RecentRunEntry { id: string; scenarioId: string; timestamp: number; }
 
@@ -46,6 +46,8 @@ export type SortOrder = "name-asc" | "name-desc" | "id-asc";
 
 export const TERMINAL_STATUSES: Set<RunReport["status"]> = new Set(["passed", "failed"]);
 
+const CATALOGUE_FILTER_PARAMS = ["filter", "category", "scenarioFilter"] as const;
+
 export const FILTER_OPTIONS: { key: ScenarioFilter; label: string }[] = [
   { key: "all", label: "All" },
   { key: "xlm", label: "XLM" },
@@ -76,46 +78,28 @@ export function filterScenario(scenario: ScenarioSummary, filter: ScenarioFilter
   return true;
 }
 
-export function searchScenario(scenario: ScenarioSummary, query: string): boolean {
-  const q = query.trim().toLowerCase();
-  if (!q) return true;
-  return (
-    scenario.name.toLowerCase().includes(q) ||
-    scenario.id.toLowerCase().includes(q) ||
-    scenario.description.toLowerCase().includes(q)
-  );
-}
-
-export function sortScenarios(list: ScenarioSummary[], order: SortOrder): ScenarioSummary[] {
-  const sorted = [...list];
-  sorted.sort((a, b) => {
-    if (order === "name-asc") {
-      const cmp = a.name.localeCompare(b.name);
-      return cmp !== 0 ? cmp : a.id.localeCompare(b.id);
+export function getCatalogueFilterFromParams(params: URLSearchParams): ScenarioFilter {
+  for (const key of CATALOGUE_FILTER_PARAMS) {
+    const value = params.get(key);
+    if (value && FILTER_OPTIONS.some((option) => option.key === value)) {
+      return value as ScenarioFilter;
     }
-    if (order === "name-desc") {
-      const cmp = b.name.localeCompare(a.name);
-      return cmp !== 0 ? cmp : a.id.localeCompare(b.id);
-    }
-    // id-asc
-    return a.id.localeCompare(b.id);
-  });
-  return sorted;
-}
-
-const VALID_CATEGORIES = new Set<string>(FILTER_OPTIONS.map((o) => o.key));
-
-function parseCategory(value: string | null): ScenarioFilter {
-  if (value && VALID_CATEGORIES.has(value)) return value as ScenarioFilter;
+  }
   return "all";
 }
 
 export function Dashboard() {
+  const router = useRouter();
+  const pathname = usePathname();
+  const searchParams = useSearchParams();
   const [scenarios, setScenarios] = useState<ScenarioSummary[]>([]);
-  const [favoritesLoaded, setFavoritesLoaded] = useState(false);
+  const [filter, setFilter] = useState<ScenarioFilter>(() => getCatalogueFilterFromParams(searchParams ?? new URLSearchParams()));
   const [selectedId, setSelectedId] = useState<string>("");
   const [run, setRun] = useState<RunReport | null>(null);
-  const [reportFilter, setReportFilter] = useState<ReportFilter>("all");
+  const previousRunRef = useRef<RunReport | null>(null);
+  const [scenarioPreview, setScenarioPreview] = useState<ScenarioPreview | null>(null);
+  const [scenarioPreviewLoading, setScenarioPreviewLoading] = useState(false);
+  const [scenarioPreviewError, setScenarioPreviewError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -167,9 +151,6 @@ export function Dashboard() {
   // Idempotency key for run creation (#151)
   const [runIdempotencyKey, setRunIdempotencyKey] = useState<string>(() => crypto.randomUUID());
 
-  const router = useRouter();
-  const pathname = usePathname();
-  const searchParams = useSearchParams();
   const runIdParam = searchParams?.get("runId");
 
   useEffect(() => {
@@ -253,6 +234,19 @@ export function Dashboard() {
   const [restoringRun, setRestoringRun] = useState(false);
   const [restorationError, setRestorationError] = useState<string | null>(null);
 
+  const updateRun = useCallback((next: RunReport | null) => {
+    setRun((current) => {
+      if (next === null) {
+        previousRunRef.current = null;
+      } else if (current && current.id === next.id) {
+        previousRunRef.current = current;
+      } else if (current) {
+        previousRunRef.current = null;
+      }
+      return next;
+    });
+  }, []);
+
   useEffect(() => {
     setFavorites(new Set(readFavorites()));
     setFavoritesLoaded(true);
@@ -273,7 +267,7 @@ export function Dashboard() {
     getRun(runIdParam, controller.signal)
       .then((restored) => {
         if (!active) return;
-        setRun(restored);
+        updateRun(restored);
         setSelectedId(restored.scenarioId);
       })
       .catch((reason: unknown) => {
@@ -289,7 +283,7 @@ export function Dashboard() {
       active = false;
       controller.abort();
     };
-  }, [runIdParam, run]);
+  }, [runIdParam, run, updateRun]);
 
   function clearRestoration() {
     setRestorationError(null);
@@ -298,109 +292,20 @@ export function Dashboard() {
     router.replace(pathname + (newParams.toString() ? "?" + newParams.toString() : ""), { scroll: false });
   }
 
+  function clearCatalogueFilter() {
+    setFilter("all");
+    const newParams = new URLSearchParams(searchParams?.toString() ?? "");
+    for (const key of CATALOGUE_FILTER_PARAMS) newParams.delete(key);
+    router.replace(pathname + (newParams.toString() ? "?" + newParams.toString() : ""), { scroll: false });
+  }
 
-  // #32 — Load scenario detail on-demand, cancel stale requests
-  useEffect(() => {
-    if (!previewId) {
-      setPreviewScenario(null);
-      setPreviewError(null);
-      setPreviewDownloadError(null);
-      return;
-    }
-    previewAbortRef.current?.abort();
-    const controller = new AbortController();
-    previewAbortRef.current = controller;
-    setPreviewLoading(true);
-    setPreviewError(null);
-    setPreviewDownloadError(null);
-    getScenario(previewId, controller.signal)
-      .then((detail) => {
-        if (controller.signal.aborted) return;
-        setPreviewScenario(detail);
-      })
-      .catch((reason: unknown) => {
-        if (controller.signal.aborted) return;
-        if (reason instanceof DOMException && reason.name === "AbortError") return;
-        setPreviewError(readError(reason));
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setPreviewLoading(false);
-      });
-    return () => { controller.abort(); };
-  }, [previewId]);
-
-  useEffect(() => {
-    if (!previewId) return;
-    const controller = new AbortController();
-    setPreviewHistoryLoading(true);
-    setPreviewVersions([]);
-    setPreviewHistoryNextCursor(undefined);
-    setPreviewHistoryError(null);
-    getScenarioVersions(previewId, 10, previewHistoryCursors[previewHistoryPage], controller.signal)
-      .then((history) => {
-        if (controller.signal.aborted) return;
-        setPreviewVersions(history.items);
-        setPreviewHistoryNextCursor(history.nextCursor);
-      })
-      .catch((reason: unknown) => {
-        if (controller.signal.aborted) return;
-        if (reason instanceof ApiError && reason.code === "PERSISTENCE_REQUIRED") {
-          setPreviewHistoryError("Version history is unavailable because published persistence is disabled.");
-        } else {
-          setPreviewHistoryError(readError(reason));
-        }
-        setPreviewVersions([]);
-        setPreviewHistoryNextCursor(undefined);
-      })
-      .finally(() => { if (!controller.signal.aborted) setPreviewHistoryLoading(false); });
-    return () => controller.abort();
-  }, [previewId, previewHistoryCursors, previewHistoryPage]);
-
-  // #39 — Clear rate-limit timer when it expires or component unmounts
-  useEffect(() => {
-    return () => {
-      if (rateLimitTimerRef.current !== null) clearInterval(rateLimitTimerRef.current);
-    };
-  }, []);
-
-  // #42 — Announce meaningful run lifecycle transitions to assistive technology
-  const prevRunStatusRef = useRef<string | null>(null);
-  useEffect(() => {
-    const currentStatus = run?.status ?? null;
-    const prev = prevRunStatusRef.current;
-    prevRunStatusRef.current = currentStatus;
-    if (!currentStatus || currentStatus === prev) return;
-    const scenarioName = run ? (scenarios.find((s) => s.id === run.scenarioId)?.name ?? run.scenarioId) : "";
-    let message = "";
-    if (prev === null && currentStatus && !TERMINAL_STATUSES.has(currentStatus)) {
-      message = `Run started for scenario ${scenarioName}.`;
-    } else if (currentStatus === "passed") {
-      message = `Run passed for scenario ${scenarioName}.`;
-    } else if (currentStatus === "failed") {
-      const failSummary = run?.summary
-        ? `${run.summary.stepsFailed} step${run.summary.stepsFailed !== 1 ? "s" : ""} and ${run.summary.assertionsFailed} assertion${run.summary.assertionsFailed !== 1 ? "s" : ""} failed.`
-        : "Check the report for details.";
-      message = `Run failed for scenario ${scenarioName}. ${failSummary}`;
-    }
-    // Catalogue recovery: scenarios were previously unavailable and now loaded.
-    if (prevCatalogueErrorRef.current && catalogueError === null && scenarios.length > 0) {
-      message = `Catalogue recovered. ${scenarios.length} scenarios available.`;
-      prevCatalogueErrorRef.current = null;
-    } else if (catalogueError !== null) {
-      prevCatalogueErrorRef.current = catalogueError;
-    }
-    // Polling recovery: run monitoring was previously failing and now succeeds.
-    if (prevPollingErrorRef.current && pollingError === null && consecutiveFailures === 0 && run) {
-      message = `Run monitoring resumed for scenario ${run.scenarioId}.`;
-      prevPollingErrorRef.current = null;
-    } else if (pollingError !== null || consecutiveFailures > 0) {
-      prevPollingErrorRef.current = pollingError ?? `Polling failure ${consecutiveFailures}`;
-    }
-    if (message && message !== lastAnnouncedRef.current) {
-      lastAnnouncedRef.current = message;
-      setLiveAnnouncement(message);
-    }
-  }, [run, scenarios, catalogueError, pollingError, consecutiveFailures]);
+  function selectCatalogueFilter(next: ScenarioFilter) {
+    setFilter(next);
+    const newParams = new URLSearchParams(searchParams?.toString() ?? "");
+    for (const key of CATALOGUE_FILTER_PARAMS) newParams.delete(key);
+    if (next !== "all") newParams.set("category", next);
+    router.replace(pathname + (newParams.toString() ? "?" + newParams.toString() : ""), { scroll: false });
+  }
 
   const loadScenarios = useCallback(() => {
     let active = true;
@@ -449,9 +354,41 @@ export function Dashboard() {
   }, [filteredScenarios, selectedId]);
 
   useEffect(() => {
-    if (!run || isOffline || isBrowserOffline || !navigator.onLine || TERMINAL_STATUSES.has(run.status)) return;
-    const reconnectRead = reconnectedRef.current;
-    if (consecutiveFailures >= 5 && !reconnectRead) return; // Exhausted retries
+    if (!selectedId) {
+      setScenarioPreview(null);
+      setScenarioPreviewLoading(false);
+      setScenarioPreviewError(null);
+      return;
+    }
+
+    let active = true;
+    const controller = new AbortController();
+    setScenarioPreview(null);
+    setScenarioPreviewLoading(true);
+    setScenarioPreviewError(null);
+
+    getScenario(selectedId, controller.signal)
+      .then((preview) => {
+        if (active) setScenarioPreview(preview);
+      })
+      .catch((reason: unknown) => {
+        if (!active) return;
+        if (reason instanceof DOMException && reason.name === "AbortError") return;
+        setScenarioPreviewError(readError(reason));
+      })
+      .finally(() => {
+        if (active) setScenarioPreviewLoading(false);
+      });
+
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [selectedId]);
+
+  useEffect(() => {
+    if (!run || terminalStatuses.has(run.status)) return;
+    if (consecutiveFailures >= 5) return; // Exhausted retries
 
     const activeRunId = run.id;
     let active = true;
@@ -472,9 +409,9 @@ export function Dashboard() {
       inFlightController = controller;
 
       try {
-        const updatedRun = await getRun(activeRunId, controller.signal);
-        if (!active || !wasVisible || currentRequestVersion !== requestVersion) return;
-        setRun(updatedRun);
+        const updatedRun = await getRun(run!.id, controller.signal);
+        if (!active) return;
+        updateRun(updatedRun);
         setConsecutiveFailures(0);
         setPollingError(null);
       } catch (reason: unknown) {
@@ -482,7 +419,7 @@ export function Dashboard() {
         if (reason instanceof DOMException && reason.name === "AbortError") return;
 
         if (reason instanceof ApiError && reason.code === "RUN_NOT_FOUND") {
-          setRun(null);
+          updateRun(null);
           clearRestoration(); // Clear from URL as well
           setError("The requested run could not be found. It may have expired.");
           return;
@@ -538,18 +475,7 @@ export function Dashboard() {
       inFlightController?.abort();
       if (timerId !== null) window.clearTimeout(timerId);
     };
-  }, [run, isOffline, isBrowserOffline, consecutiveFailures]);
-
-  // #201 — Save terminal runs to recent-run history
-  const prevRunIdRef = useRef<string | null>(null);
-  useEffect(() => {
-    if (!run || !TERMINAL_STATUSES.has(run.status)) return;
-    if (prevRunIdRef.current === run.id) return;
-    prevRunIdRef.current = run.id;
-    const entry: RecentRunEntry = { id: run.id, scenarioId: run.scenarioId, timestamp: Date.now() };
-    saveRecentRun(entry);
-    setRecentRuns(getRecentRuns());
-  }, [run]);
+  }, [run, consecutiveFailures, updateRun]);
 
   const selected = useMemo(() => scenarios.find((scenario) => scenario.id === selectedId), [scenarios, selectedId]);
   const selectedVersion = selected
@@ -602,15 +528,10 @@ export function Dashboard() {
     if (rateLimitCountdown !== null) return;
     setStarting(true);
     setError(null);
-    setRun(null);
+    updateRun(null);
     try {
-      const key = crypto.randomUUID();
-      const visibleVersion = previewId === selectedId && previewScenario?.id === selectedId
-        ? previewScenario.version
-        : selected.version;
-      const newRun = await startRun(selectedId, visibleVersion, key);
-      setRun(newRun);
-      setRunIdempotencyKey(crypto.randomUUID());
+      const newRun = await startRun(selectedId);
+      updateRun(newRun);
       const newParams = new URLSearchParams(searchParams?.toString() ?? "");
       newParams.set("runId", newRun.id);
       router.replace(pathname + "?" + newParams.toString(), { scroll: false });
@@ -814,28 +735,7 @@ export function Dashboard() {
               tabIndex={filter === option.key ? 0 : -1}
               aria-controls="scenario-grid"
               className={`filter-pill ${filter === option.key ? "active" : ""}`}
-              onClick={() => setFilter(option.key)}
-              onKeyDown={(event) => {
-                const currentIndex = FILTER_OPTIONS.findIndex((item) => item.key === option.key);
-                let nextIndex: number | null = null;
-                if (event.key === "ArrowRight") {
-                  nextIndex = (currentIndex + 1) % FILTER_OPTIONS.length;
-                } else if (event.key === "ArrowLeft") {
-                  nextIndex = (currentIndex - 1 + FILTER_OPTIONS.length) % FILTER_OPTIONS.length;
-                } else if (event.key === "Home") {
-                  nextIndex = 0;
-                } else if (event.key === "End") {
-                  nextIndex = FILTER_OPTIONS.length - 1;
-                }
-
-                if (nextIndex !== null) {
-                  event.preventDefault();
-                  categoryTabRefs.current[FILTER_OPTIONS[nextIndex].key]?.focus();
-                } else if (event.key === "Enter" || event.key === " ") {
-                  event.preventDefault();
-                  setFilter(option.key);
-                }
-              }}
+              onClick={() => selectCatalogueFilter(option.key)}
             >
               {option.label}
             </button>
@@ -940,13 +840,26 @@ export function Dashboard() {
               <button type="button" className="run-button run-button--secondary" style={{ marginTop: '16px', minWidth: 'auto', padding: '10px 16px' }} onClick={loadScenarios}>Retry</button>
             </div>
           ) : filteredScenarios.length === 0 ? (
-            <div className="empty-scenarios" role="status" aria-live="polite">
-              <strong>No scenarios found</strong>
-              {searchQuery.trim() ? (
-                <p>No scenarios match &quot;{searchQuery.trim()}&quot;. <button type="button" className="inline-clear" onClick={() => setSearchQuery("")}>Clear search</button></p>
-              ) : (
-                <p>No scenarios match the selected filter (&quot;{FILTER_OPTIONS.find((o) => o.key === filter)?.label}&quot;).</p>
-              )}
+            <div
+              className="empty-scenarios"
+              role="status"
+              aria-live="polite"
+              aria-label="No matching Testnet scenarios"
+              aria-describedby="empty-scenarios-context"
+            >
+              <strong id="empty-scenarios-title">No scenarios found</strong>
+              <p id="empty-scenarios-context">
+                No Testnet scenarios match &quot;{FILTER_OPTIONS.find((o) => o.key === filter)?.label ?? "All"}&quot;.
+                Clear the filter to show all available scenarios.
+              </p>
+              <button
+                type="button"
+                className="run-button run-button--secondary empty-scenarios-clear"
+                aria-label={`Clear scenario filter: ${FILTER_OPTIONS.find((o) => o.key === filter)?.label ?? "All"}`}
+                onClick={clearCatalogueFilter}
+              >
+                Clear filter
+              </button>
             </div>
           ) : (
             filteredScenarios.map((scenario, index) => (
@@ -1073,6 +986,24 @@ export function Dashboard() {
             </p>
           )}
         </div>
+        <section className="scenario-preview" aria-labelledby="scenario-preview-heading" aria-busy={scenarioPreviewLoading}>
+          <div className="scenario-preview-heading">
+            <div><p className="eyebrow">READ-ONLY / TESTNET</p><h3 id="scenario-preview-heading">Scenario preview</h3></div>
+            {scenarioPreview && <span className="scenario-preview-version">V{scenarioPreview.version}</span>}
+          </div>
+          {!selected ? (
+            <p className="scenario-preview-state">Choose a scenario to inspect its operations and assertions.</p>
+          ) : scenarioPreviewLoading ? (
+            <p className="scenario-preview-state" role="status">Loading scenario definition…</p>
+          ) : scenarioPreviewError ? (
+            <p className="scenario-preview-state" role="alert">Couldn&apos;t load scenario details: {scenarioPreviewError}</p>
+          ) : scenarioPreview ? (
+            <div className="scenario-preview-lists">
+              <ScenarioPreviewList title="Operations" entries={scenarioPreview.steps} />
+              <ScenarioPreviewList title="Assertions" entries={scenarioPreview.assertions} />
+            </div>
+          ) : null}
+        </section>
       </section>
 
       {recentRuns.length > 0 && (
@@ -1220,12 +1151,7 @@ export function Dashboard() {
             <EmptyReport />
           )
         ) : (
-          <RunView
-            run={run}
-            isOffline={isOffline}
-            reportFilter={reportFilter}
-            scenarioName={scenarios.find((scenario) => scenario.id === run.scenarioId)?.name ?? run.scenarioId}
-          />
+          <RunView run={run} previousRun={previousRunRef.current} />
         )}
       </section>
 
@@ -1234,20 +1160,45 @@ export function Dashboard() {
   );
 }
 
-function RunView({ run, reportFilter, scenarioName, isOffline }: { run: RunReport; reportFilter: ReportFilter; scenarioName: string; isOffline: boolean }) {
-  const isTerminal = terminalStatuses.has(run.status);
-  const [now, setNow] = useState(() => Date.now());
-  const [downloading, setDownloading] = useState(false);
-  const [downloadError, setDownloadError] = useState<string | null>(null);
+function ScenarioPreviewList({ title, entries }: { title: string; entries: ScenarioPreviewEntry[] }) {
+  const visibleEntries = entries.slice(0, scenarioPreviewItemLimit);
 
-  useEffect(() => {
-    if (isTerminal) return;
-    const interval = setInterval(() => {
-      setNow(Date.now());
-    }, 1000);
-    return () => clearInterval(interval);
-  }, [isTerminal, run.id]);
+  return (
+    <details className="scenario-preview-list">
+      <summary>{title}<span>{entries.length}</span></summary>
+      {visibleEntries.length === 0 ? (
+        <p className="scenario-preview-empty">No {title.toLowerCase()} defined.</p>
+      ) : (
+        <ol>
+          {visibleEntries.map((entry, index) => (
+            <li key={`${entry.id ?? entry.type}-${index}`}>
+              <strong>{humanize(entry.id ?? entry.type)}</strong>
+              {entry.id && <span className="scenario-preview-type">{humanize(entry.type)}</span>}
+              <dl>
+                {Object.entries(entry)
+                  .filter(([key, value]) => key !== "id" && key !== "type" && value !== undefined)
+                  .map(([key, value]) => (
+                    <div key={key}>
+                      <dt>{humanize(key)}</dt>
+                      <dd><code>{Array.isArray(value) ? value.join(" → ") : value}</code></dd>
+                    </div>
+                  ))}
+              </dl>
+            </li>
+          ))}
+        </ol>
+      )}
+      {entries.length > scenarioPreviewItemLimit && (
+        <p className="scenario-preview-limit" role="status">
+          Showing the first {scenarioPreviewItemLimit} of {entries.length} {title.toLowerCase()}.
+        </p>
+      )}
+    </details>
+  );
+}
 
+export function RunView({ run, previousRun }: { run: RunReport; previousRun?: RunReport | null }) {
+  const pending = !terminalStatuses.has(run.status);
   const createdLabel = formatLocaleDateTime(run.createdAt);
   const completedLabel = run.completedAt ? formatLocaleDateTime(run.completedAt) : null;
   const expiryTimestamp = typeof run.expiresAt === "string" ? Date.parse(run.expiresAt) : NaN;
@@ -1364,51 +1315,33 @@ function RunView({ run, reportFilter, scenarioName, isOffline }: { run: RunRepor
             {step.ledger && <code className="ledger">L#{step.ledger}</code>}
           </div>
         ))}
-        {run.assertions.map((assertion, index) => (
-          <AssertionRow key={`${assertion.type}-${index}`} assertion={assertion} reportFilter={reportFilter} />
-        ))}
-        {run.error && (
-          <div className="run-error" role="alert">
-            <WarningIcon />
-            <div style={{ flex: 1 }}>
-              <strong>{run.error.code}</strong>
-              <span>{sanitizeErrorMessage(run.error.message, run.error.category)}</span>
-              <details className="error-diagnostics" open style={{ marginTop: "12px", borderTop: "1px dashed #dda395", paddingTop: "8px" }}>
-                <summary style={{ cursor: "pointer", fontSize: "11px", fontWeight: "700", letterSpacing: "0.08em", textTransform: "uppercase" }}>
-                  Diagnostic details
-                </summary>
-                <div style={{ display: "grid", gridTemplateColumns: "auto 1fr", gap: "6px 14px", marginTop: "8px", fontSize: "12px" }}>
-                  <span className="label">CATEGORY:</span>
-                  <span>{ERROR_CATEGORY_LABELS[run.error.category] ?? run.error.category}</span>
-                  <span className="label">RETRYABILITY:</span>
-                  <span>{getRetryabilityLabel(run.error.retryable)}</span>
-                  {run.error.failedStepId && (
-                    <>
-                      <span className="label">FAILED STEP:</span>
-                      <span>
-                        <a href={`#step-${run.error.failedStepId}`} style={{ color: "var(--deep)", fontWeight: 600 }}>
-                          {humanize(run.error.failedStepId)}
-                        </a>
-                      </span>
-                    </>
-                  )}
-                  {run.error.stellarTransactionCode && (
-                    <>
-                      <span className="label">TX CODE:</span>
-                      <code>{run.error.stellarTransactionCode}</code>
-                    </>
-                  )}
-                  {run.error.stellarOperationCodes && run.error.stellarOperationCodes.length > 0 && (
-                    <>
-                      <span className="label">OP CODES:</span>
-                      <code>{run.error.stellarOperationCodes.join(", ")}</code>
-                    </>
-                  )}
-                </div>
-              </details>
+        {run.assertions.map((assertion, index) => {
+          const previous = findPreviousAssertion(previousRun, run, assertion, index);
+          const comparison = compareAssertionEvidence(previous, assertion);
+          return (
+            <div className="assertion" key={`${assertion.type}-${index}`}>
+              <span className={`step-dot ${assertion.status}`}><CheckIcon /></span>
+              <div>
+                <span className="label">ASSERTION / {assertion.type}</span>
+                <strong>{assertion.message}</strong>
+                <span className={`assertion-status ${comparison.statusChanged ? "assertion-status-change" : ""}`}>
+                  Status: {assertion.status}{comparison.statusChanged && previous ? ` (changed from ${previous.status})` : ""}
+                </span>
+                <dl className="assertion-evidence">
+                  <div className={comparison.expectedChanged ? "assertion-evidence-changed" : ""}>
+                    <dt>Expected</dt>
+                    <dd><code>{formatEvidence(assertion.expected)}</code></dd>
+                  </div>
+                  <div className={comparison.actualChanged ? "assertion-evidence-changed" : ""}>
+                    <dt>Actual</dt>
+                    <dd><code>{formatEvidence(assertion.actual)}</code></dd>
+                  </div>
+                </dl>
+              </div>
             </div>
-          </div>
-        )}
+          );
+        })}
+        {run.error && <div className="run-error"><WarningIcon /><div><strong>{run.error.code}</strong><span>{run.error.message}</span></div></div>}
       </div>
       <aside className="summary-card">
         <p className="eyebrow">RUN SUMMARY</p>
@@ -1850,8 +1783,21 @@ function readError(reason: unknown): string {
   return "An unexpected error occurred.";
 }
 
-function humanize(value: string): string { return value.split("-").map(titleCase).join(" "); }
+function humanize(value: string): string { return value.replace(/([a-z0-9])([A-Z])/g, "$1-$2").split("-").map(titleCase).join(" "); }
 function titleCase(value: string): string { return value.charAt(0).toUpperCase() + value.slice(1); }
+
+function findPreviousAssertion(
+  previousRun: RunReport | null | undefined,
+  currentRun: RunReport,
+  assertion: AssertionResult,
+  index: number,
+): AssertionResult | undefined {
+  return findMatchingAssertion(previousRun?.assertions, assertion, index, currentRun.assertions);
+}
+
+export function formatEvidence(value: JsonValue): string {
+  return deterministicJsonString(value);
+}
 
 function formatLocaleDateTime(iso: string): string {
   try {
