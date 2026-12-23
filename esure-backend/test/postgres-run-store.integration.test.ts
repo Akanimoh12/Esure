@@ -1,42 +1,43 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
-import { existsSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { readFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
+import { resolve } from "node:path";
 import { randomUUID } from "node:crypto";
-import EmbeddedPostgres from "embedded-postgres";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { RunReport } from "../src/domain.js";
-import { Database, runMigrations } from "../src/database.js";
+import { runMigrations, type Database } from "../src/database.js";
 import type { AppConfig } from "../src/config.js";
 import { PostgresRunStore } from "../src/run-store.js";
+import { PublishedScenarioRepository } from "../src/published-scenarios.js";
+import { createScenarioRegistry } from "../src/scenarios.js";
 import { buildApp } from "../src/app.js";
+import { embeddedPostgresAvailable, startEmbeddedPostgres, type EmbeddedPostgresContext } from "./embedded-postgres.js";
 
-const port = 55_433;
-const postgresAvailable = process.platform !== "win32" || existsSync("C:/Windows/System32/VCRUNTIME140.dll") ||
-  existsSync("node_modules/@embedded-postgres/windows-x64/native/bin/VCRUNTIME140.dll");
-
-(postgresAvailable ? describe.sequential : describe.skip)("PostgresRunStore", () => {
-  let postgres: EmbeddedPostgres;
+(embeddedPostgresAvailable ? describe.sequential : describe.skip)("PostgresRunStore", () => {
+  let context: EmbeddedPostgresContext;
   let database: Database;
-  let directory: string;
   let store: PostgresRunStore;
 
   beforeAll(async () => {
-    directory = await mkdtemp(join(tmpdir(), "esure-run-history-"));
-    postgres = new EmbeddedPostgres({ databaseDir: directory, user: "postgres", password: "test-password", port, persistent: true, onLog: () => undefined, onError: () => undefined });
-    await postgres.initialise();
-    await postgres.start();
-    database = new Database(databaseConfig(`postgres://postgres:test-password@127.0.0.1:${port}/postgres`));
-    const roles = await readFile(resolve("database/bootstrap-roles.sql"), "utf8");
-    await database.query(roles);
-    await runMigrations(database);
-    store = new PostgresRunStore(database, 60_000);
+    context = await startEmbeddedPostgres({
+      prefix: "esure-run-history-",
+      setup: async ({ database: db }) => {
+        database = db;
+        const roles = await readFile(resolve("database/bootstrap-roles.sql"), "utf8");
+        await database.query(roles);
+        await runMigrations(database);
+        store = new PostgresRunStore(database, 60_000);
+        // Reconcile bundled scenarios so the published catalogue is populated
+        // before the "serves persisted run history" test posts a run by ID.
+        const registry = createScenarioRegistry();
+        const repository = new PublishedScenarioRepository(database);
+        await repository.reconcile(registry);
+      },
+    });
+    database = context.database;
   }, 60_000);
 
   afterAll(async () => {
-    await database?.close();
-    await postgres?.stop();
-    await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    await context?.stop();
   }, 30_000);
 
   it("persists, reloads, and updates API-compatible reports", async () => {
@@ -44,13 +45,14 @@ const postgresAvailable = process.platform !== "win32" || existsSync("C:/Windows
     await store.create(run);
     expect(await store.get(run.id)).toEqual(run);
     expect(await new PostgresRunStore(database, 60_000).get(run.id)).toEqual(run);
+    expect(await store.getVersioned(run.id)).toMatchObject({ report: run, revision: 0 });
 
     const updated = await store.update(run.id, {
       status: "passed",
       completedAt: new Date().toISOString(),
       steps: [{ id: "pay", type: "payment", status: "passed", message: "Confirmed." }],
       summary: { stepsPassed: 1, stepsFailed: 0, assertionsPassed: 0, assertionsFailed: 0 },
-    });
+    }, 0);
     expect(updated).toMatchObject({ id: run.id, status: "passed", steps: [{ id: "pay", status: "passed" }] });
     expect(await store.get(run.id)).toEqual(updated);
   });
@@ -96,7 +98,7 @@ const postgresAvailable = process.platform !== "win32" || existsSync("C:/Windows
 
   it("serves persisted run history after rebuilding the API app", async () => {
     const app = buildApp({
-      config: databaseConfig(`postgres://postgres:test-password@127.0.0.1:${port}/postgres`),
+      config: databaseConfig(context.databaseUrl),
       ledger: { execute: async () => ({ steps: [], assertions: [] }) },
     });
     let runId: string;
@@ -116,7 +118,7 @@ const postgresAvailable = process.platform !== "win32" || existsSync("C:/Windows
     }
 
     const restartedApp = buildApp({
-      config: databaseConfig(`postgres://postgres:test-password@127.0.0.1:${port}/postgres`),
+      config: databaseConfig(context.databaseUrl),
       ledger: { execute: async () => ({ steps: [], assertions: [] }) },
     });
     try {
@@ -127,7 +129,30 @@ const postgresAvailable = process.platform !== "win32" || existsSync("C:/Windows
     } finally {
       await restartedApp.close();
     }
-  });
+  }, 30_000);
+
+  it("rejects malformed run IDs before PostgreSQL lookups", async () => {
+    const app = buildApp({
+      config: databaseConfig(context.databaseUrl),
+      ledger: { execute: async () => ({ steps: [], assertions: [] }) },
+    });
+    try {
+      await app.ready();
+      for (const url of [
+        "/api/v1/runs/not-a-uuid",
+        "/api/v1/runs/not-a-uuid/report",
+      ]) {
+        const response = await app.inject({ method: "GET", url });
+        expect(response.statusCode).toBe(400);
+        expect(response.json().error).toMatchObject({
+          code: "INVALID_REQUEST",
+          message: "The request did not match the API schema.",
+        });
+      }
+    } finally {
+      await app.close();
+    }
+  }, 30_000);
 
   it("applies and reverses the run history migration", async () => {
     const down = await readFile(resolve("migrations/003_persistent_run_history.down.sql"), "utf8");
@@ -140,6 +165,87 @@ const postgresAvailable = process.platform !== "win32" || existsSync("C:/Windows
       WHERE table_schema = 'public' AND table_name = 'runs' AND column_name = 'run_id'`);
     expect(restored.rowCount).toBe(1);
   });
+  it("rejects updates whose version no longer matches (optimistic concurrency)", async () => {
+    const run = report();
+    await store.create(run);
+    const observed = await store.getVersioned(run.id);
+    expect(observed?.revision).toBe(0);
+    // A concurrent writer bumps the stored version out from under this store.
+    await database.query(`UPDATE runs SET version = version + 1 WHERE run_id = $1`, [run.id]);
+    await expect(store.update(run.id, { status: "passed" }, observed!.revision)).rejects.toThrow(
+      /was modified by another writer/,
+    );
+    // The rejected update must not have changed the report.
+    expect((await store.get(run.id))?.status).toBe("running");
+  });
+
+  it("pruneExpired deletes expired terminal runs through the audited cleanup path", async () => {
+    const expired = report({ status: "passed", completedAt: new Date(0).toISOString() });
+    const active = report({ status: "running" });
+    await store.create(expired);
+    await store.create(active);
+    await database.query(
+      `INSERT INTO run_steps(run_id, step_index, step_id, step_type, status) VALUES ($1, 0, 'pay', 'payment', 'passed')`,
+      [expired.id],
+    );
+
+    const deleted = await store.pruneExpired(10);
+    expect(deleted).toBe(1);
+    expect(await store.get(expired.id)).toBeUndefined();
+    expect(await store.get(active.id)).toEqual(active);
+
+    // One cleanup_audit entry was written for the deleted run.
+    const audit = await database.query<{ count: string }>(
+      `SELECT count(*)::text AS count FROM cleanup_audit WHERE action = 'delete_run' AND target_table = 'runs' AND target_id = $1`,
+      [expired.id],
+    );
+    expect(audit.rows[0]!.count).toBe("1");
+
+    // Dependent records were removed with the run (ON DELETE CASCADE).
+    const steps = await database.query<{ count: string }>(
+      `SELECT count(*)::text AS count FROM run_steps WHERE run_id = $1`,
+      [expired.id],
+    );
+    expect(steps.rows[0]!.count).toBe("0");
+  });
+
+  it("pruneExpired keeps terminal runs inside the 30-day cleanup floor even past retention", async () => {
+    const recent = report({ status: "passed", completedAt: new Date(Date.now() - 120_000).toISOString() });
+    await store.create(recent);
+
+    expect(await store.pruneExpired(10)).toBe(0);
+    // Reads still hide it via the retention filter, but the row survives.
+    expect(await store.get(recent.id)).toBeUndefined();
+    const rows = await database.query<{ count: string }>(
+      `SELECT count(*)::text AS count FROM runs WHERE run_id = $1`,
+      [recent.id],
+    );
+    expect(rows.rows[0]!.count).toBe("1");
+  });
+
+  it("pruneExpired dry-run reports the eligible count without deleting", async () => {
+    const expired = report({ status: "failed", completedAt: new Date(0).toISOString() });
+    await store.create(expired);
+
+    expect(await store.pruneExpired(10, { dryRun: true })).toBe(1);
+    const rows = await database.query<{ count: string }>(
+      `SELECT count(*)::text AS count FROM runs WHERE run_id = $1`,
+      [expired.id],
+    );
+    expect(rows.rows[0]!.count).toBe("1");
+
+    // A real prune afterwards removes it, and repeating the prune is a no-op.
+    expect(await store.pruneExpired(10)).toBe(1);
+    expect(await store.pruneExpired(10)).toBe(0);
+  });
+
+  it("pruneExpired deletes nothing when no runs are expired", async () => {
+    const active = report({ status: "running" });
+    await store.create(active);
+    expect(await store.pruneExpired(10)).toBe(0);
+    expect(await store.get(active.id)).toEqual(active);
+  });
+
 });
 
 function report(overrides: Partial<RunReport> = {}): RunReport {
@@ -162,8 +268,9 @@ function report(overrides: Partial<RunReport> = {}): RunReport {
 function databaseConfig(databaseUrl: string): AppConfig {
   return {
     host: "127.0.0.1", port: 3001, logLevel: "silent", horizonUrl: "https://horizon-testnet.stellar.org", friendbotUrl: "https://friendbot.stellar.org",
-    runTimeoutMs: 5_000, stepTimeoutMs: 1_000, maxConcurrentRuns: 2, maxStoredRuns: 100, runRetentionMs: 60_000,
+    runTimeoutMs: 5_000, stepTimeoutMs: 1_000, shutdownTimeoutMs: 30_000, maxConcurrentRuns: 2, metricsEnabled: false, maxConcurrentFriendbotRequests: 5, maxStoredRuns: 100, runRetentionMs: 60_000,
     rateLimitMax: 100, runRateLimitMax: 50, rateLimitWindowMs: 60_000, bodyLimitBytes: 16_384,
     persistenceMode: "published", runPersistenceEnabled: true, databaseUrl, databasePoolMax: 5, databaseConnectionTimeoutMs: 5_000, databaseQueryTimeoutMs: 5_000, databaseIdleTimeoutMs: 10_000,
+    idempotencyMaxEntries: 1_000, idempotencyRetentionMs: 86_400_000,
   };
 }

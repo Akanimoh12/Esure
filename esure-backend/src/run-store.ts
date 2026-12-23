@@ -1,16 +1,27 @@
+import { randomUUID } from "node:crypto";
 import type { RunReport } from "./domain.js";
-import { RunCapacityError } from "./errors.js";
-import type { QueryResultRow } from "pg";
+import { OptimisticConcurrencyError, RunCapacityError } from "./errors.js";
+import type { PoolClient, QueryResultRow } from "pg";
 import type { Database } from "./database.js";
 
 export interface RunStore {
   create(run: RunReport): void | Promise<void>;
   get(id: string): RunReport | undefined | Promise<RunReport | undefined>;
-  update(id: string, update: Partial<RunReport>): RunReport | Promise<RunReport>;
+  getVersioned(id: string): VersionedRun | undefined | Promise<VersionedRun | undefined>;
+  /**
+   * Update a run only if the caller's observed revision is still current.
+   */
+  update(id: string, update: Partial<RunReport>, expectedVersion: number): RunReport | Promise<RunReport>;
+}
+
+export interface VersionedRun {
+  report: RunReport;
+  revision: number;
 }
 
 export class InMemoryRunStore implements RunStore {
   readonly #runs = new Map<string, RunReport>();
+  readonly #versions = new Map<string, number>();
 
   constructor(
     private readonly maxEntries = 500,
@@ -29,30 +40,59 @@ export class InMemoryRunStore implements RunStore {
       const terminal = [...this.#runs.entries()].find(([, candidate]) => isTerminal(candidate));
       if (!terminal) throw new RunCapacityError("The run store is full with active runs. Try again later.");
       this.#runs.delete(terminal[0]);
+      this.#versions.delete(terminal[0]);
     }
     this.#runs.set(run.id, structuredClone(run));
+    this.#versions.set(run.id, 0);
   }
 
   get(id: string): RunReport | undefined {
-    this.removeExpired();
-    const run = this.#runs.get(id);
-    return run ? structuredClone(run) : undefined;
+    return this.getVersioned(id)?.report;
   }
 
-  update(id: string, update: Partial<RunReport>): RunReport {
+  getVersioned(id: string): VersionedRun | undefined {
+    this.removeExpired();
+    const run = this.#runs.get(id);
+    return run ? { report: structuredClone(run), revision: this.#versions.get(id) ?? 0 } : undefined;
+  }
+
+  update(id: string, update: Partial<RunReport>, expectedVersion: number): RunReport {
     this.removeExpired();
     const current = this.#runs.get(id);
     if (!current) throw new Error(`Run ${id} does not exist`);
+    if (this.#versions.get(id) !== expectedVersion) throw new OptimisticConcurrencyError(id);
     const updated = { ...current, ...structuredClone(update) };
     this.#runs.set(id, updated);
+    this.#versions.set(id, expectedVersion + 1);
     return structuredClone(updated);
+  }
+
+  markOrphaned({ ageThresholdMs, activeRunIds = new Set(), dryRun = false }: { ageThresholdMs: number; activeRunIds?: ReadonlySet<string>; dryRun?: boolean } = { ageThresholdMs: 0 }): number {
+    const cutoff = this.now() - ageThresholdMs;
+    let count = 0;
+    for (const [id, run] of this.#runs) {
+      if (isTerminal(run)) continue;
+      if (activeRunIds.has(run.id)) continue;
+      if (Date.parse(run.createdAt) > cutoff) continue;
+      if (!dryRun) {
+        run.status = "failed";
+        run.completedAt = new Date(this.now()).toISOString();
+        run.error = { code: "SERVER_SHUTDOWN", message: "Run marked failed by orphan cleanup.", category: "internal", retryable: false };
+        this.#versions.set(id, (this.#versions.get(id) ?? 0) + 1);
+      }
+      count++;
+    }
+    return count;
   }
 
   private removeExpired(): void {
     const cutoff = this.now() - this.retentionMs;
     for (const [id, run] of this.#runs) {
       const terminalAt = run.completedAt ? Date.parse(run.completedAt) : Number.NaN;
-      if (isTerminal(run) && Number.isFinite(terminalAt) && terminalAt <= cutoff) this.#runs.delete(id);
+      if (isTerminal(run) && Number.isFinite(terminalAt) && terminalAt <= cutoff) {
+        this.#runs.delete(id);
+        this.#versions.delete(id);
+      }
     }
   }
 }
@@ -65,6 +105,7 @@ interface PersistedRunRow extends QueryResultRow {
   scenario_content_hash: string;
   network: "testnet";
   status: RunReport["status"];
+  version: number;
   created_at: Date | string;
   completed_at: Date | string | null;
   steps: RunReport["steps"];
@@ -92,9 +133,13 @@ export class PostgresRunStore implements RunStore {
   }
 
   async get(id: string): Promise<RunReport | undefined> {
+    return (await this.getVersioned(id))?.report;
+  }
+
+  async getVersioned(id: string): Promise<VersionedRun | undefined> {
     const result = await this.database.query<PersistedRunRow>(
       `SELECT run_id, scenario_id, scenario_version, scenario_schema_version,
-        scenario_content_hash, network, status, created_at, completed_at,
+        scenario_content_hash, network, status, version, created_at, completed_at,
         steps, assertions, summary, error
       FROM runs
       WHERE run_id = $1
@@ -103,35 +148,174 @@ export class PostgresRunStore implements RunStore {
       [id, this.retentionMs],
     );
     const row = result.rows[0];
-    return row ? reportFromRow(row) : undefined;
+    return row ? { report: reportFromRow(row), revision: row.version } : undefined;
   }
 
-  async update(id: string, update: Partial<RunReport>): Promise<RunReport> {
+  async update(id: string, update: Partial<RunReport>, expectedVersion: number): Promise<RunReport> {
     const current = await this.get(id);
     if (!current) throw new Error(`Run ${id} does not exist`);
     const updated = sanitizeRunReport({ ...current, ...structuredClone(update) });
     const result = await this.database.query(
       `UPDATE runs SET
-        scenario_id = $2,
-        scenario_version = $3,
-        scenario_schema_version = $4,
-        scenario_content_hash = $5,
-        network = $6,
-        status = $7,
-        created_at = $8,
-        completed_at = $9,
-        duration_ms = $10,
-        steps = $11::jsonb,
-        assertions = $12::jsonb,
-        summary = $13::jsonb,
-        error = $14::jsonb
+        scenario_id = $3,
+        scenario_version = $4,
+        scenario_schema_version = $5,
+        scenario_content_hash = $6,
+        network = $7,
+        status = $8,
+        created_at = $9,
+        completed_at = $10,
+        duration_ms = $11,
+        steps = $12::jsonb,
+        assertions = $13::jsonb,
+        summary = $14::jsonb,
+        error = $15::jsonb,
+        version = version + 1
       WHERE run_id = $1
-        AND (completed_at IS NULL OR completed_at > clock_timestamp() - ($15 * interval '1 millisecond'))`,
-      [id, ...runValues(updated).slice(1), this.retentionMs],
+        AND version = $2
+        AND (completed_at IS NULL OR completed_at > clock_timestamp() - ($16 * interval '1 millisecond'))`,
+      [id, expectedVersion, ...runValues(updated).slice(1), this.retentionMs],
     );
-    if (result.rowCount !== 1) throw new Error(`Run ${id} does not exist`);
+    if (result.rowCount !== 1) throw new OptimisticConcurrencyError(id);
     return structuredClone(updated);
   }
+
+  /**
+   * Physically deletes expired terminal runs in bounded batches (issue #160).
+   *
+   * Reads already hide reports past `retentionMs`; this operator-invoked method
+   * removes the rows for real. Deletion goes through the database's audited
+   * cleanup guard (`guard_run_cleanup`, migration 001): every batch runs in its
+   * own transaction as the `esure_maintenance` role with transaction-local
+   * `esure.cleanup_mode=on` and a fresh `esure.cleanup_id`, and writes a
+   * `cleanup_audit` row per deleted run before the DELETE executes. The guard
+   * additionally enforces a hard 30-day floor, so a run is deleted only when it
+   * is terminal (`passed`/`failed`), beyond the configured retention cutoff,
+   * AND older than that database-enforced floor; younger rows stay hidden by
+   * reads until they age past it.
+   *
+   * Each batch commits atomically and the loop stops at the first failing
+   * batch, so previously committed batches stay deleted and a partial failure
+   * never loses auditability — rerunning the prune is idempotent and simply
+   * finds fewer (or no) eligible rows. `dryRun` reports the eligible count
+   * without deleting anything.
+   */
+  async pruneExpired(batchSize = 100, options: { dryRun?: boolean } = {}): Promise<number> {
+    const limit = Math.max(1, Math.trunc(batchSize));
+    if (options.dryRun) {
+      const result = await this.database.query<{ count: string }>(
+        `SELECT count(*)::text AS count FROM runs WHERE ${expiredRunPredicate}`,
+        [this.retentionMs],
+      );
+      return Number(result.rows[0]?.count ?? 0);
+    }
+
+    let totalDeleted = 0;
+    for (;;) {
+      const deleted = await this.database.transaction(async (client) => {
+        await client.query("SET LOCAL ROLE esure_maintenance");
+        await client.query("SET LOCAL esure.cleanup_mode = 'on'");
+        const cleanupId = randomUUID();
+        await client.query("SELECT set_config('esure.cleanup_id', $1, true)", [cleanupId]);
+        const runIds = await selectExpiredRunIds(client, expiredRunPredicate, this.retentionMs, limit);
+        if (runIds.length === 0) return 0;
+        await client.query(
+          `INSERT INTO cleanup_audit(cleanup_id, action, target_table, target_id, reason)
+           SELECT $1, 'delete_run', 'runs', run_id, 'expired run retention prune'
+           FROM unnest($2::uuid[]) AS targets(run_id)`,
+          [cleanupId, runIds],
+        );
+        const result = await client.query("DELETE FROM runs WHERE run_id = ANY($1::uuid[])", [runIds]);
+        return result.rowCount ?? 0;
+      });
+      totalDeleted += deleted;
+      if (deleted < limit) break;
+    }
+    return totalDeleted;
+  }
+
+  /**
+   * Marks orphaned non-terminal runs as failed (issue #219).
+   *
+   * A run is "orphaned" when the process that started it has exited without
+   * completing it — the row is still in a non-terminal status (`running`,
+   * `requested`, etc.) and has no `completed_at`, but was created longer
+   * ago than `ageThresholdMs`.
+   *
+   * Active runs (created recently) are always excluded so a slow-running
+   * scenario is never incorrectly marked. Only runs older than the threshold
+   * and still in a non-terminal status are eligible.
+   *
+   * The operation is idempotent: running it again on already-marked runs is a
+   * no-op because those rows now have `status = 'failed'` and `completed_at`
+   * set, so the WHERE clause no longer matches them.
+   *
+   * @param ageThresholdMs  Minimum age (ms) of the run's `created_at` before
+   *                        it may be considered orphaned. Default: 1 hour.
+   * @param options.dryRun  When true, returns the count of eligible runs
+   *                        without modifying any rows.
+   * @returns The number of runs marked (or eligible, in dry-run mode).
+   */
+  async markOrphaned(
+    ageThresholdMs = 3_600_000,
+    options: { dryRun?: boolean } = {},
+  ): Promise<number> {
+    const threshold = Math.max(0, Math.trunc(ageThresholdMs));
+
+    // Orphan eligibility: non-terminal, no completion timestamp, older than
+    // the age threshold.  Crucially, this never touches rows whose status is
+    // already 'passed' or 'failed'.
+    const orphanedWhere = `status NOT IN ('passed', 'failed')
+      AND completed_at IS NULL
+      AND created_at < clock_timestamp() - ($1 * interval '1 millisecond')`;
+
+    if (options.dryRun) {
+      const result = await this.database.query<{ count: string }>(
+        `SELECT count(*)::text AS count FROM runs WHERE ${orphanedWhere}`,
+        [threshold],
+      );
+      return Number(result.rows[0]?.count ?? 0);
+    }
+
+    const interruptionError = JSON.stringify({
+      code: "ORPHANED_RUN",
+      message: "Run was orphaned by a process exit and has been marked failed by the operator cleanup tool.",
+      category: "infrastructure",
+      retryable: false,
+    });
+
+    const result = await this.database.query<{ run_id: string }>(
+      `UPDATE runs
+          SET status       = 'failed',
+              completed_at = clock_timestamp(),
+              error        = $2::jsonb,
+              version      = version + 1
+        WHERE ${orphanedWhere}
+        RETURNING run_id`,
+      [threshold, interruptionError],
+    );
+    return result.rowCount ?? 0;
+  }
+
+}
+
+/**
+ * Eligibility predicate shared by the dry-run count and the batch selection:
+ * terminal status, a known completion time, beyond the configured retention
+ * cutoff, and past the `guard_run_cleanup` 30-day floor (migration 001), which
+ * would otherwise reject the DELETE mid-transaction.
+ */
+const expiredRunPredicate = `status IN ('passed', 'failed')
+      AND completed_at IS NOT NULL
+      AND completed_at <= clock_timestamp() - ($1 * interval '1 millisecond')
+      AND completed_at < clock_timestamp() - interval '30 days'`;
+
+async function selectExpiredRunIds(client: PoolClient, predicate: string, retentionMs: number, limit: number): Promise<string[]> {
+  const result = await client.query<{ run_id: string }>(
+    `SELECT run_id FROM runs WHERE ${predicate} ORDER BY completed_at LIMIT $2`,
+    [retentionMs, limit],
+  );
+  return result.rows.map((row) => row.run_id);
 }
 
 function runValues(run: RunReport): unknown[] {
