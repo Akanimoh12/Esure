@@ -45,6 +45,8 @@ jobs:
         with:
           node-version: ${{ matrix.node-version }}
           cache: npm
+          cache-dependency-path: esure-cli/package-lock.json
+          cache: npm
           cache-dependency-path: esure-backend/package-lock.json
       - run: npm ci --no-workspaces
       - run: npm run check
@@ -68,6 +70,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+          cache: npm
+          cache-dependency-path: esure-cli/package-lock.json
           cache: npm
           cache-dependency-path: esure-frontend/package-lock.json
       - run: npm ci --no-workspaces
@@ -97,6 +101,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node-version }}
+          cache: npm
+          cache-dependency-path: esure-cli/package-lock.json
       - name: Install backend dependencies
         working-directory: esure-backend
         run: npm ci --no-workspaces
