@@ -345,6 +345,76 @@ describe("report comparison (Issue #48)", () => {
   });
 });
 
+describe("report comparison subject references (Issue #377)", () => {
+  const baseAssertion = {
+    type: "balanceEquals",
+    status: "passed",
+    expected: "100.0000000",
+    actual: "100.0000000",
+    message: "Balance matches.",
+  };
+
+  function makeRun(id: string, assertions: typeof baseAssertion[]): RunReport {
+    return {
+      ...run,
+      id,
+      assertions: assertions.map((a, i) => ({ ...a, subjectRef: `subj-${i}` })),
+      summary: { stepsPassed: 0, stepsFailed: 0, assertionsPassed: assertions.length, assertionsFailed: 0 },
+      error: undefined,
+    };
+  }
+
+  it("matches assertions by subjectRef across reports", () => {
+    const a = makeRun("run-a", [{ ...baseAssertion, subjectRef: "bal-1" }]);
+    const b = makeRun("run-b", [{ ...baseAssertion, subjectRef: "bal-1" }]);
+    const comp = compareReports(a, b);
+    expect(comp.assertions).toHaveLength(1);
+    expect(comp.assertions[0]?.key).toBe("bal-1");
+    expect(comp.assertions[0]?.statusChange).toBe("unchanged");
+    expect(comp.summary.assertionsUnchanged).toBe(1);
+  });
+
+  it("does not match assertions with different subjectRefs even when type matches", () => {
+    const a = makeRun("run-a", [{ ...baseAssertion, subjectRef: "bal-1" }]);
+    const b = makeRun("run-b", [{ ...baseAssertion, subjectRef: "bal-2" }]);
+    const comp = compareReports(a, b);
+    expect(comp.assertions).toHaveLength(2);
+    expect(comp.summary.assertionsRemoved).toBe(1);
+    expect(comp.summary.assertionsAdded).toBe(1);
+    expect(comp.summary.assertionsUnchanged).toBe(0);
+  });
+
+  it("flags evidenceChanged when expected/actual differ but status is unchanged", () => {
+    const a = makeRun("run-a", [{ ...baseAssertion, subjectRef: "bal-1", actual: "100.0000000" }]);
+    const b = makeRun("run-b", [{ ...baseAssertion, subjectRef: "bal-1", actual: "99.0000000" }]);
+    const comp = compareReports(a, b);
+    const entry = comp.assertions[0];
+    expect(entry?.evidenceChanged).toBe(true);
+    expect(entry?.statusChange).toBe("changed");
+    expect(comp.summary.assertionsChanged).toBe(1);
+  });
+
+  it("falls back to type#occurrence keys when subjectRef is absent", () => {
+    const a = {
+      ...run,
+      id: "run-a",
+      assertions: [{ ...baseAssertion }, { ...baseAssertion }],
+      summary: { stepsPassed: 0, stepsFailed: 0, assertionsPassed: 2, assertionsFailed: 0 },
+      error: undefined,
+    };
+    const b = {
+      ...run,
+      id: "run-b",
+      assertions: [{ ...baseAssertion, status: "failed" }],
+      summary: { stepsPassed: 0, stepsFailed: 0, assertionsPassed: 0, assertionsFailed: 1 },
+      error: undefined,
+    };
+    const comp = compareReports(a, b);
+    expect(comp.assertions.find((x) => x.key === "balanceEquals#0")?.statusChange).toBe("changed");
+    expect(comp.assertions.find((x) => x.key === "balanceEquals#1")?.statusChange).toBe("removed");
+  });
+});
+
 describe("report comparison property invariants (Issue #283)", () => {
   // Deterministic PRNG so generated reports are reproducible across runs.
   function mulberry32(seed: number): () => number {
@@ -493,6 +563,104 @@ describe("report comparison property invariants (Issue #283)", () => {
       // Every reported entry is classified exactly once.
       expect(comp.steps).toHaveLength(union(stepIds(a), stepIds(b)).size);
       expect(comp.assertions).toHaveLength(union(assertionKeys(a), assertionKeys(b)).size);
+    }
+  });
+
+  it("repeated assertion types with multiple occurrences are classified exactly once", () => {
+    const rand = mulberry32(0xcafe_1234);
+    const REPEAT_ROUNDS = 30;
+
+    for (let round = 0; round < REPEAT_ROUNDS; round += 1) {
+      // Build two reports where the same assertion type appears many times
+      // (exercising the ${type}#${index} occurrence keys).
+      const build = (seed: number, offset: number): RunReport => {
+        const r = mulberry32(seed);
+        const pick = <T>(items: readonly T[]): T => items[Math.floor(r() * items.length)];
+        const status = (): "passed" | "failed" => (r() < 0.5 ? "passed" : "failed");
+        const assertionCount = 1 + Math.floor(r() * 6); // 1..6 assertions
+        const assertions = Array.from({ length: assertionCount }, (_, i) => ({
+          type: pick(["balanceEquals", "trustlineExists", "offerExists"]),
+          status: status(),
+          expected: `${i}.0000000`,
+          actual: `${i}.0000000`,
+          message: `Assertion ${i}.`,
+        }));
+        const stepsPassed = 0;
+        return {
+          ...run,
+          id: `run-repeat-${offset}`,
+          status: "failed",
+          createdAt: "2026-10-16T00:00:00.000Z",
+          completedAt: "2026-10-16T00:00:10.000Z",
+          steps: [],
+          assertions,
+          summary: {
+            stepsPassed,
+            stepsFailed: 0,
+            assertionsPassed: assertions.filter((a) => a.status === "passed").length,
+            assertionsFailed: assertions.filter((a) => a.status === "failed").length,
+          },
+          error: undefined,
+        };
+      };
+
+      const a = build(round, round);
+      const b = build(0xdead_beef + round, round + 1000);
+      const comp = compareReports(a, b);
+
+      // All assertion keys from both reports must be accounted for exactly once.
+      const totalKeys = new Set([...assertionKeys(a), ...assertionKeys(b)]).size;
+      expect(comp.assertionsAdded + comp.assertionsRemoved + comp.assertionsChanged + comp.assertionsUnchanged)
+        .toBe(totalKeys);
+      expect(comp.assertions).toHaveLength(totalKeys);
+    }
+  });
+
+  it("count conservation holds when one report is a superset of the other", () => {
+    const rand = mulberry32(0x1234_5678);
+    for (let i = 0; i < 15; i += 1) {
+      const base = generateReport(rand, i);
+      // Build b as a superset: add extra steps and assertions of existing types.
+      const extraSteps: StepResult[] = [
+        { id: `extra-step-${i}`, type: "payment", status: "passed", message: "Extra." },
+        { id: `extra-step-${i}-2`, type: "balance", status: "failed", message: "Extra fail." },
+      ];
+      const extraAssertions: AssertionResult[] = [
+        { type: "balanceEquals", status: "passed", expected: "1", actual: "1", message: "Extra assert." },
+        { type: "balanceEquals", status: "failed", expected: "2", actual: "0", message: "Extra fail assert." },
+      ];
+      const b: RunReport = {
+        ...base,
+        id: `run-super-${i}`,
+        steps: [...base.steps, ...extraSteps],
+        assertions: [...base.assertions, ...extraAssertions],
+      };
+      const comp = compareReports(base, b);
+
+      // The two extra steps must be reported as added.
+      expect(comp.stepsAdded).toBe(2);
+      expect(comp.stepsRemoved).toBe(0);
+      // All original steps are unchanged (same ids, same statuses).
+      expect(comp.stepsUnchanged).toBe(base.steps.length);
+      // Total = union size.
+      expect(comp.stepsAdded + comp.stepsRemoved + comp.stepsChanged + comp.stepsUnchanged)
+        .toBe(base.steps.length + 2);
+
+      // The two extra assertions must be reported as added (balanceEquals#n, balanceEquals#n+1).
+      expect(comp.assertionsAdded).toBe(2);
+      expect(comp.assertionsRemoved).toBe(0);
+      expect(comp.assertionsAdded + comp.assertionsRemoved + comp.assertionsChanged + comp.assertionsUnchanged)
+        .toBe(new Set([...assertionKeys(base), ...assertionKeys(b)]).size);
+    }
+  });
+
+  it("generated reports are reproducible with the same seed", () => {
+    const seed1 = mulberry32(SEED);
+    const seed2 = mulberry32(SEED);
+    const reports1 = Array.from({ length: 10 }, (_, i) => generateReport(seed1, i));
+    const reports2 = Array.from({ length: 10 }, (_, i) => generateReport(seed2, i));
+    for (let i = 0; i < 10; i += 1) {
+      expect(reports1[i]).toEqual(reports2[i]);
     }
   });
 });

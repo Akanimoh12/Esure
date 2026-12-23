@@ -1,11 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { buildApp } from "../src/app.js";
-import { closeAfterDrain, type AppInstance } from "../src/app.js";
-import type { LedgerExecution, LedgerExecutionOptions, LedgerGateway, Scenario } from "../src/domain.js";
+import { buildApp, closeAfterDrain, type AppInstance } from "../src/app.js";
+import type { LedgerExecution, LedgerGateway, Scenario } from "../src/domain.js";
 import type { AppConfig } from "../src/config.js";
 import { SafeRunError } from "../src/errors.js";
 import { DatabaseUnavailableError } from "../src/database.js";
-import type { RunLifecycleLog } from "../src/run-service.js";
+import { RunService, type RunLifecycleLog } from "../src/run-service.js";
+import { InMemoryRunStore } from "../src/run-store.js";
+import { createScenarioRegistry } from "../src/scenarios.js";
 import { completeScenario } from "./fixtures.js";
 
 const config: AppConfig = {
@@ -18,6 +19,7 @@ const config: AppConfig = {
   stepTimeoutMs: 1_000,
   shutdownTimeoutMs: 30_000,
   maxConcurrentRuns: 2,
+  metricsEnabled: false,
   maxConcurrentFriendbotRequests: 5,
   maxStoredRuns: 100,
   runRetentionMs: 60_000,
@@ -621,6 +623,10 @@ describe("Esure API", () => {
       ["/api/v1/scenarios/xlm-payment/versions?limit=0"],
       ["/api/v1/scenarios/xlm-payment/versions?limit=101"],
       ["/api/v1/scenarios/xlm-payment/versions?cursor=1.5"],
+      ["/api/v1/scenarios/xlm-payment/versions?cursor=0"],
+      ["/api/v1/scenarios/xlm-payment/versions?cursor=01"],
+      ["/api/v1/scenarios/xlm-payment/versions?cursor=2147483648"],
+      ["/api/v1/scenarios/xlm-payment/versions?cursor=9007199254740992"],
       ["/api/v1/scenarios/xlm-payment/versions?unknown=1"],
       ["/api/v1/scenarios/xlm-payment/versions/1.5"],
       ["/api/v1/scenarios/xlm-payment/versions/1e2"],
@@ -640,6 +646,8 @@ describe("Esure API", () => {
       for (const url of [
         "/api/v1/scenarios/xlm-payment/versions?limit=1",
         "/api/v1/scenarios/xlm-payment/versions?limit=100",
+        "/api/v1/scenarios/xlm-payment/versions?cursor=1",
+        "/api/v1/scenarios/xlm-payment/versions?cursor=2147483647",
         "/api/v1/scenarios/xlm-payment/versions/1",
         "/api/v1/scenarios/xlm-payment/versions/1/export?format=json",
       ]) {
@@ -691,7 +699,7 @@ describe("graceful shutdown", () => {
       const pendingDrain = new Promise<void>(() => {});
       const persistenceClose = vi.fn(async () => {});
       const app = {
-        runs: { drain: () => pendingDrain },
+        runs: { drain: () => pendingDrain, cancelActive: vi.fn() },
         close: async () => { await persistenceClose(); },
       };
       const closing = closeAfterDrain(app, 100);
@@ -707,7 +715,7 @@ describe("graceful shutdown", () => {
   });
 });
 
-describe("idempotency store — capacity and expiry via injected clock", () => {
+describe("idempotency store ï¿½ capacity and expiry via injected clock", () => {
   it("rejects new keys once idempotencyMaxEntries is reached", async () => {
     const app = createApp({
       config: { ...config, idempotencyMaxEntries: 1, idempotencyRetentionMs: 86_400_000 },

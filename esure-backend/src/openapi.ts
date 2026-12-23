@@ -32,7 +32,7 @@ export function openApiDocument() {
     servers: [{ url: "/" }],
     paths: {
       "/health": { get: { operationId: "getHealth", responses: { "200": { description: "Healthy" } } } },
-      "/ready": { get: { operationId: "getReadiness", responses: { "200": { description: "Ready" }, "503": { description: "Database unavailable" } } } },
+      "/ready": { get: { operationId: "getReadiness", description: "Pool saturation is true when waitingCount is above zero or when every configured pool slot is occupied with no idle client. Saturation clears when waitingCount returns to zero and an idle client is available.", responses: { "200": { description: "Ready" }, "503": { description: "Database unavailable" } } } },
       "/api/v1/scenarios": {
         get: {
           operationId: "listScenarios",
