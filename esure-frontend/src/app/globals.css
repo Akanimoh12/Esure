@@ -134,6 +134,9 @@ button { color:inherit; }
 .copy-error { color:var(--red); font:500 10px var(--font-mono); }
 .timeline-row,.assertion,.running-row,.run-error { position:relative; display:grid; grid-template-columns:34px 1fr auto; gap:14px; padding:24px; border-bottom:1px solid var(--line); }
 .timeline-row strong,.assertion strong,.running-row strong { display:block; margin:5px 0; font-size:15px; }.timeline-row p { color:var(--muted); font-size:12px; margin:4px 0 8px; }
+.step-timing { display:flex; flex-wrap:wrap; gap:4px 16px; margin:4px 0 8px; color:var(--muted); font:500 10px var(--font-mono); }
+.assertion-references { display:flex; flex-wrap:wrap; gap:4px 16px; margin-top:8px; color:var(--muted); font:500 10px var(--font-mono); }
+.assertion-references a { color:var(--deep); }
 .timeline-row a { color:var(--deep); display:inline-flex; align-items:center; gap:6px; font:600 11px var(--font-mono); }
 .tx-actions { display:flex; flex-wrap:wrap; align-items:center; gap:12px; }
 .step-dot { width:24px; height:24px; border:1px solid var(--line); border-radius:50%; display:grid; place-items:center; }.step-dot.passed { background:var(--green); border-color:var(--green); }.step-dot.failed { color:white; background:var(--red); border-color:var(--red); }.step-dot svg { width:13px; stroke:currentColor; stroke-width:2; }

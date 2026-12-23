@@ -43,6 +43,8 @@ export interface StepResult {
   status: "passed" | "failed";
   transactionHash?: string;
   ledger?: number;
+  timestamp?: string;
+  durationMs?: number;
   stellarTransactionCode?: string;
   stellarOperationCodes?: string[];
   message: string;
@@ -51,6 +53,9 @@ export interface StepResult {
 export interface AssertionResult {
   type: string;
   status: "passed" | "failed";
+  account?: string;
+  asset?: string;
+  step?: string;
   expected: JsonValue;
   actual: JsonValue;
   message: string;
@@ -74,8 +79,7 @@ export interface RunReport {
   status: RunStatus;
   createdAt: string;
   completedAt?: string;
-  /** Untrusted optional hint; malformed values must not invalidate a report. */
-  expiresAt?: unknown;
+  feeCharged?: string | null;
   steps: StepResult[];
   assertions: AssertionResult[];
   summary: {

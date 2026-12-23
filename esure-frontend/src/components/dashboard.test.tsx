@@ -473,6 +473,76 @@ describe("Dashboard component scenario filtering", () => {
   });
 });
 
+describe("Dashboard filter URL synchronization", () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    mockSearchParams = new URLSearchParams();
+    mockReplace.mockClear();
+    vi.spyOn(api, "listScenarios").mockResolvedValue(mockScenarios);
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    mockSearchParams = new URLSearchParams();
+  });
+
+  it("filters immediately and debounces URL replacement", async () => {
+    render(<Dashboard />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const xlmTab = screen.getByRole("tab", { name: "XLM" });
+    fireEvent.click(xlmTab);
+    expect(xlmTab.getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByText("01 AVAILABLE")).toBeDefined();
+    expect(mockReplace).not.toHaveBeenCalled();
+
+    act(() => vi.advanceTimersByTime(299));
+    expect(mockReplace).not.toHaveBeenCalled();
+
+    act(() => vi.advanceTimersByTime(1));
+    expect(mockReplace).toHaveBeenCalledWith("/dashboard?filter=xlm", { scroll: false });
+  });
+
+  it("follows back and forward filter navigation and cancels a pending URL write", async () => {
+    const { rerender } = render(<Dashboard />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    fireEvent.click(screen.getByRole("tab", { name: "Expected Failure" }));
+    expect(screen.getByText("01 AVAILABLE")).toBeDefined();
+
+    mockSearchParams = new URLSearchParams("?filter=xlm");
+    rerender(<Dashboard />);
+    expect(screen.getByRole("tab", { name: "XLM" }).getAttribute("aria-selected")).toBe("true");
+
+    mockSearchParams = new URLSearchParams("?filter=issued-asset");
+    rerender(<Dashboard />);
+    expect(screen.getByRole("tab", { name: "Issued Asset" }).getAttribute("aria-selected")).toBe("true");
+
+    act(() => vi.advanceTimersByTime(300));
+    expect(mockReplace).not.toHaveBeenCalled();
+  });
+
+  it("cancels a pending URL write on unmount", async () => {
+    const { unmount } = render(<Dashboard />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    fireEvent.click(screen.getByRole("tab", { name: "XLM" }));
+    unmount();
+
+    act(() => vi.advanceTimersByTime(300));
+    expect(mockReplace).not.toHaveBeenCalled();
+  });
+});
+
 describe("Dashboard component catalogue loading and retry", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
@@ -599,6 +669,128 @@ describe("Dashboard URL Restoration", () => {
     // Should display the run ID eventually
     await screen.findByText("run-456");
     expect(startRunMock).not.toHaveBeenCalled(); // Absense of POST request on restore
+  });
+
+  it("displays large charged fees exactly in stroops", async () => {
+    mockSearchParams = new URLSearchParams("?runId=run-fee");
+    vi.spyOn(api, "getRun").mockResolvedValue({
+      ...mockRun,
+      id: "run-fee",
+      feeCharged: "9007199254740993",
+    });
+
+    render(<Dashboard />);
+
+    expect(await screen.findByText("FEE CHARGED")).toBeDefined();
+    expect(screen.getByText("9007199254740993 stroops")).toBeDefined();
+  });
+
+  it("omits charged fee metadata for older reports", async () => {
+    mockSearchParams = new URLSearchParams("?runId=run-old");
+    vi.spyOn(api, "getRun").mockResolvedValue({ ...mockRun, id: "run-old" });
+
+    render(<Dashboard />);
+
+    await screen.findByText("run-old");
+    expect(screen.queryByText("FEE CHARGED")).toBeNull();
+  });
+
+  it("renders valid step timing and ignores invalid timing values", async () => {
+    mockSearchParams = new URLSearchParams("?runId=run-timing");
+    const timestamp = "2026-12-23T04:30:00.000Z";
+    vi.spyOn(api, "getRun").mockResolvedValue({
+      ...mockRun,
+      id: "run-timing",
+      steps: [
+        {
+          id: "timed-step",
+          type: "payment",
+          status: "passed",
+          timestamp,
+          durationMs: 125,
+          message: "Completed.",
+        },
+        {
+          id: "invalid-timing",
+          type: "payment",
+          status: "failed",
+          timestamp: "not-a-timestamp",
+          durationMs: -1,
+          message: "Failed.",
+        },
+      ],
+    });
+
+    const { container } = render(<Dashboard />);
+
+    expect(await screen.findByText("Duration: 125 ms")).toBeDefined();
+    expect(container.querySelector(`time[datetime="${timestamp}"]`)).not.toBeNull();
+    expect(screen.getAllByLabelText("Step timing")).toHaveLength(1);
+    expect(screen.queryByText("Duration: -1 ms")).toBeNull();
+    expect(screen.queryByText("Timestamp: not-a-timestamp")).toBeNull();
+  });
+
+  it("supports older reports without step timing fields", async () => {
+    mockSearchParams = new URLSearchParams("?runId=run-legacy");
+    vi.spyOn(api, "getRun").mockResolvedValue({
+      ...mockRun,
+      id: "run-legacy",
+      steps: [{ id: "legacy-step", type: "payment", status: "passed", message: "Completed." }],
+    });
+
+    render(<Dashboard />);
+
+    await screen.findByText("Completed.");
+    expect(screen.queryByLabelText("Step timing")).toBeNull();
+  });
+
+  it("renders valid assertion references and links only to existing steps", async () => {
+    mockSearchParams = new URLSearchParams("?runId=run-assertions");
+    vi.spyOn(api, "getRun").mockResolvedValue({
+      ...mockRun,
+      id: "run-assertions",
+      steps: [{ id: "payment-step", type: "payment", status: "passed", message: "Paid." }],
+      assertions: [
+        {
+          type: "balanceEquals",
+          status: "passed",
+          account: "primary-account",
+          asset: "native-xlm",
+          step: "payment-step",
+          expected: "10",
+          actual: "10",
+          message: "Balance matched.",
+        },
+        {
+          type: "stepSucceeded",
+          status: "failed",
+          account: "invalid reference",
+          asset: "",
+          step: "missing-step",
+          expected: true,
+          actual: false,
+          message: "Step did not succeed.",
+        },
+        {
+          type: "accountExists",
+          status: "passed",
+          expected: true,
+          actual: true,
+          message: "Legacy assertion.",
+        },
+      ],
+    });
+
+    const { container } = render(<Dashboard />);
+
+    expect(await screen.findByText("Balance matched.")).toBeDefined();
+    expect(screen.getByText("Account: Primary Account")).toBeDefined();
+    expect(screen.getByText("Asset: Native Xlm")).toBeDefined();
+    const stepLink = screen.getByRole("link", { name: "Step: Payment Step" });
+    expect(stepLink.getAttribute("href")).toBe("#step-payment-step");
+    expect(container.querySelector("#step-payment-step")).not.toBeNull();
+    expect(screen.getAllByLabelText("Assertion references")).toHaveLength(1);
+    expect(screen.getByText("Legacy assertion.")).toBeDefined();
   });
 
   it("shows unavailable state for missing run", async () => {
