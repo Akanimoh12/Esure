@@ -15,6 +15,12 @@ export const FILTER_OPTIONS: { key: ScenarioFilter; label: string }[] = [
   { key: "expected-failure", label: "Expected Failure" },
 ];
 
+const FILTER_DEBOUNCE_MS = 300;
+
+function readScenarioFilter(value: string | null): ScenarioFilter {
+  return FILTER_OPTIONS.find((option) => option.key === value)?.key ?? "all";
+}
+
 export function filterScenario(scenario: ScenarioSummary, filter: ScenarioFilter): boolean {
   if (filter === "all") return true;
   const text = `${scenario.id} ${scenario.name} ${scenario.description}`.toLowerCase();
@@ -25,8 +31,14 @@ export function filterScenario(scenario: ScenarioSummary, filter: ScenarioFilter
 }
 
 export function Dashboard() {
+  const router = useRouter();
+  const pathname = usePathname();
+  const searchParams = useSearchParams();
+  const searchParamsString = searchParams?.toString() ?? "";
+  const filterParam = new URLSearchParams(searchParamsString).get("filter");
+
   const [scenarios, setScenarios] = useState<ScenarioSummary[]>([]);
-  const [filter, setFilter] = useState<ScenarioFilter>("all");
+  const [filter, setFilter] = useState<ScenarioFilter>(() => readScenarioFilter(filterParam));
   const [selectedId, setSelectedId] = useState<string>("");
   const [run, setRun] = useState<RunReport | null>(null);
   const [loading, setLoading] = useState(true);
@@ -36,13 +48,32 @@ export function Dashboard() {
   const [pollingError, setPollingError] = useState<string | null>(null);
   const [consecutiveFailures, setConsecutiveFailures] = useState(0);
 
-  const router = useRouter();
-  const pathname = usePathname();
-  const searchParams = useSearchParams();
   const runIdParam = searchParams?.get("runId");
 
   const [restoringRun, setRestoringRun] = useState(false);
   const [restorationError, setRestorationError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setFilter(readScenarioFilter(filterParam));
+  }, [filterParam, pathname]);
+
+  useEffect(() => {
+    const newParams = new URLSearchParams(searchParamsString);
+    if (filter === "all") {
+      newParams.delete("filter");
+    } else {
+      newParams.set("filter", filter);
+    }
+
+    const updatedSearchParams = newParams.toString();
+    if (updatedSearchParams === searchParamsString) return;
+
+    const timeoutId = window.setTimeout(() => {
+      router.replace(pathname + (updatedSearchParams ? `?${updatedSearchParams}` : ""), { scroll: false });
+    }, FILTER_DEBOUNCE_MS);
+
+    return () => window.clearTimeout(timeoutId);
+  }, [filter, pathname, router, searchParamsString]);
 
   useEffect(() => {
     if (!runIdParam || run) return;
@@ -337,6 +368,7 @@ function RunView({ run }: { run: RunReport }) {
   const createdLabel = formatLocaleDateTime(run.createdAt);
   const completedLabel = run.completedAt ? formatLocaleDateTime(run.completedAt) : null;
   const durationLabel = run.completedAt ? computeDuration(run.createdAt, run.completedAt) : null;
+  const stepIds = new Set(run.steps.map((step) => step.id).filter(isValidReference));
 
   return (
     <div className="report-grid">
@@ -344,20 +376,43 @@ function RunView({ run }: { run: RunReport }) {
         <div className="report-meta">
           <span>RUN ID</span><div className="id-cell"><code>{run.id}</code><CopyButton value={run.id} label="run ID" /></div>
           <span>NETWORK</span><code>{run.network}</code>
+          {run.feeCharged != null && <><span>FEE CHARGED</span><code>{run.feeCharged} stroops</code></>}
           <span>CREATED</span><code title={run.createdAt}>{createdLabel}</code>
           {completedLabel ? <><span>COMPLETED</span><code title={run.completedAt}>{completedLabel}</code></> : null}
           {durationLabel ? <><span>DURATION</span><code>{durationLabel}</code></> : null}
         </div>
         {pending && <div className="running-row"><span className="spinner" /><div><strong>{titleCase(run.status)}</strong><span>Esure is executing this flow on Stellar Testnet.</span></div></div>}
-        {run.steps.map((step, index) => (
-          <div className="timeline-row" key={step.id}>
-            <span className={`step-dot ${step.status}`}><CheckIcon /></span>
-            <div><span className="label">STEP {String(index + 1).padStart(2, "0")} / {step.type}</span><strong>{humanize(step.id)}</strong><p>{step.message}</p>{step.transactionHash && <div className="tx-actions"><a href={`https://stellar.expert/explorer/testnet/tx/${step.transactionHash}`} target="_blank" rel="noreferrer">View transaction <ArrowIcon /></a><CopyButton value={step.transactionHash} label={`transaction ${step.transactionHash}`} /></div>}</div>
-            {step.ledger && <code className="ledger">L#{step.ledger}</code>}
-          </div>
-        ))}
+        {run.steps.map((step, index) => {
+          const timestamp = formatStepTimestamp(step.timestamp);
+          const duration = formatStepDuration(step.durationMs);
+          return (
+            <div className="timeline-row" id={stepIds.has(step.id) ? stepAnchorId(step.id) : undefined} key={step.id}>
+              <span className={`step-dot ${step.status}`}><CheckIcon /></span>
+              <div>
+                <span className="label">STEP {String(index + 1).padStart(2, "0")} / {step.type}</span>
+                <strong>{humanize(step.id)}</strong>
+                <p>{step.message}</p>
+                {(timestamp || duration) && (
+                  <div className="step-timing" aria-label="Step timing">
+                    {timestamp && <span>Timestamp: <time dateTime={step.timestamp}>{timestamp}</time></span>}
+                    {duration && <span>Duration: {duration}</span>}
+                  </div>
+                )}
+                {step.transactionHash && <div className="tx-actions"><a href={`https://stellar.expert/explorer/testnet/tx/${step.transactionHash}`} target="_blank" rel="noreferrer">View transaction <ArrowIcon /></a><CopyButton value={step.transactionHash} label={`transaction ${step.transactionHash}`} /></div>}
+              </div>
+              {step.ledger && <code className="ledger">L#{step.ledger}</code>}
+            </div>
+          );
+        })}
         {run.assertions.map((assertion, index) => (
-          <div className="assertion" key={`${assertion.type}-${index}`}><span className={`step-dot ${assertion.status}`}><CheckIcon /></span><div><span className="label">ASSERTION / {assertion.type}</span><strong>{assertion.message}</strong></div></div>
+          <div className="assertion" key={`${assertion.type}-${index}`}>
+            <span className={`step-dot ${assertion.status}`}><CheckIcon /></span>
+            <div>
+              <span className="label">ASSERTION / {assertion.type}</span>
+              <strong>{assertion.message}</strong>
+              <AssertionReferences assertion={assertion} stepIds={stepIds} />
+            </div>
+          </div>
         ))}
         {run.error && <div className="run-error"><WarningIcon /><div><strong>{run.error.code}</strong><span>{run.error.message}</span></div></div>}
       </div>
@@ -367,6 +422,22 @@ function RunView({ run }: { run: RunReport }) {
         <dl><div><dt>Steps passed</dt><dd>{run.summary.stepsPassed}</dd></div><div><dt>Steps failed</dt><dd>{run.summary.stepsFailed}</dd></div><div><dt>Assertions passed</dt><dd>{run.summary.assertionsPassed}</dd></div><div><dt>Assertions failed</dt><dd>{run.summary.assertionsFailed}</dd></div></dl>
         {terminalStatuses.has(run.status) && <a className="download" href={`/api/backend/api/v1/runs/${run.id}/report`} download>Download JSON report <DownloadIcon /></a>}
       </aside>
+    </div>
+  );
+}
+
+function AssertionReferences({ assertion, stepIds }: { assertion: RunReport["assertions"][number]; stepIds: Set<string> }) {
+  const account = isValidReference(assertion.account) ? assertion.account : null;
+  const asset = isValidReference(assertion.asset) ? assertion.asset : null;
+  const step = isValidReference(assertion.step) && stepIds.has(assertion.step) ? assertion.step : null;
+
+  if (!account && !asset && !step) return null;
+
+  return (
+    <div className="assertion-references" aria-label="Assertion references">
+      {account && <span>Account: {humanize(account)}</span>}
+      {asset && <span>Asset: {humanize(asset)}</span>}
+      {step && <a href={`#${stepAnchorId(step)}`}>Step: {humanize(step)}</a>}
     </div>
   );
 }
@@ -432,6 +503,24 @@ function formatLocaleDateTime(iso: string): string {
   } catch {
     return iso;
   }
+}
+
+function formatStepTimestamp(value: string | undefined): string | null {
+  if (!value || !Number.isFinite(Date.parse(value))) return null;
+  return formatLocaleDateTime(value);
+}
+
+function formatStepDuration(value: number | undefined): string | null {
+  if (value === undefined || !Number.isFinite(value) || value < 0) return null;
+  return `${value} ms`;
+}
+
+function isValidReference(value: unknown): value is string {
+  return typeof value === "string" && /^[a-z][a-z0-9-]{0,63}$/.test(value);
+}
+
+function stepAnchorId(stepId: string): string {
+  return `step-${stepId}`;
 }
 
 function computeDuration(startIso: string, endIso: string): string {
