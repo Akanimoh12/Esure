@@ -129,6 +129,12 @@ implemented in `esure-backend/src/server.ts` and `esure-backend/src/app.ts`
 - `GET /health` is a cheap liveness probe and is exempt from rate limiting.
 - `GET /ready` returns `200` with database status when persistence is
   available, or `503` when it is unavailable.
+- When persistence is published, `/ready` includes bounded pool counters:
+  `totalCount`, `idleCount`, `waitingCount`, `maxCount`, and `saturated`.
+  Saturation is true while a client is waiting or while every configured pool
+  slot is occupied and no idle client is available. It returns to false once
+  waiting is zero and an idle client is available. The response never contains
+  connection strings or raw SQL.
 
 ### Deployment drain sequence
 
